@@ -89,11 +89,15 @@ class ValidateBriefTests(unittest.TestCase):
         )
 
     def test_late_edition_suppresses_history_section(self):
-        self.assertEqual(validator.validate(build_mail(hour="17", history=False), date(2026, 8, 4)), [])
-        self.assertIn(
-            "history_section_forbidden_at_17",
-            validator.validate(build_mail(hour="17"), date(2026, 8, 4)),
-        )
+        for late_hour in ("17", "18"):
+            self.assertEqual(
+                validator.validate(build_mail(hour=late_hour, history=False), date(2026, 8, 4)),
+                [],
+            )
+            self.assertIn(
+                "history_section_forbidden_at_17",
+                validator.validate(build_mail(hour=late_hour), date(2026, 8, 4)),
+            )
 
     def test_global_events_have_hard_maximum(self):
         errors = validator.validate(build_mail(global_count=16), date(2026, 8, 4))
@@ -155,6 +159,16 @@ class ValidateBriefTests(unittest.TestCase):
             )
         errors = validator.validate(mail, date(2026, 8, 4))
         self.assertIn("source_concentration_exceeded:全球重大事件", errors)
+
+    def test_excessive_bare_homepage_links_are_rejected(self):
+        bare_links = (
+            '<p><a href="https://www.reuters.com/">路透</a>'
+            '<a href="https://www.ft.com/">FT</a>'
+            '<a href="https://www.cfr.org/">CFR</a></p>'
+        )
+        mail = build_mail().replace("<h2>四、国际关系观察</h2>", f"<h2>四、国际关系观察</h2>{bare_links}")
+        errors = validator.validate(mail, date(2026, 8, 4))
+        self.assertIn("bare_homepage_links_excessive:3", errors)
 
 
 if __name__ == "__main__":

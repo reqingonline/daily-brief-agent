@@ -450,6 +450,31 @@ class SourceCollectorParserTests(unittest.TestCase):
         self.assertEqual(result["group"], "贵金属")
         self.assertEqual(result["unit"], "美元/金衡盎司")
         self.assertEqual(result["display_name"], "黄金")
+        self.assertEqual(collector.FUTURES_SYMBOLS[0]["unit"], "美分/蒲式耳")
+
+    def test_parse_yahoo_prefers_previous_bar_close_over_multiday_chart_previous(self):
+        payload = {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {
+                            "symbol": "2513.HK",
+                            "currency": "HKD",
+                            "regularMarketPrice": 349.0,
+                            "chartPreviousClose": 486.4,
+                            "regularMarketTime": 1798620000,
+                        },
+                        "indicators": {
+                            "quote": [{"close": [471.0, 380.0, 396.4, 349.0]}]
+                        },
+                    }
+                ],
+                "error": None,
+            }
+        }
+        result = collector.parse_yahoo_quote(payload, "02513.HK")
+        self.assertAlmostEqual(result["change"], -47.4, places=2)
+        self.assertAlmostEqual(result["change_pct"], -11.9576, places=2)
 
     def test_parse_tencent_quotes_for_china_indexes(self):
         payload = (

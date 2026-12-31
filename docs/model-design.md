@@ -39,7 +39,8 @@ Buzzing 不进入常规新闻来源健康计数。程序保留其聚合来源和
 - 明显英文句式泄漏；
 - 虚构的智库作者占位；
 - 全球事件的来源多样性；
-- 单一来源域名是否过度集中。
+- 单一来源域名是否过度集中；
+- 裸首页根链接（路径仅为 `/`）是否超过上限（防止退化为媒体主页而非具体文章直链）。
 
 只有同时通过基础闸门和验证器的内容才具有发送资格。
 
@@ -56,9 +57,9 @@ Buzzing 不进入常规新闻来源健康计数。程序保留其聚合来源和
 
 这个边界很重要：系统优化的是“质量错误后能够恢复”，不是“保证任何内容都能发出去”。
 
-## 5. 模型可替换性
+## 5. 模型与后端可替换性
 
-模型名称和推理强度放在未提交的 `config/codex-runtime.env`。公开示例不绑定私有或预发布模型。替换模型时不应同时修改提示、来源、订阅或定时器；先在 dry run 中比较：
+后端类型与模型参数统一放在未提交的 `config/agent-runtime.env`（同时兼容 `config/agy-runtime.env` 与 `config/codex-runtime.env`），支持 `agy`（Antigravity CLI）、`claude`（Claude Code CLI）、`codex`（Codex CLI）以及 `openai_compat`（DeepSeek、OpenRouter、OpenAI、通义、Kimi、智谱、本地服务等任意 OpenAI 兼容接口）。公开仓库不绑定特定厂商模型；AI 助手可直接读取根目录 `AGENTS.md` 与 `.agents/skills/daily-brief-deploy/SKILL.md` 按用户手头工具自动选型。替换模型时不应同时修改提示、来源、订阅或定时器；先在 dry run 中比较：
 
 - 首稿通过率；
 - 来源集中和结构错误数量；
