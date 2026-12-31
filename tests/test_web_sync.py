@@ -310,6 +310,84 @@ class WebSyncTests(unittest.TestCase):
         self.assertIn("tok-confirm-11", parts[1].get_content())
         self.assertIn("tok-unsub-11", parts[1].get_content())
 
+    def test_send_confirmations_otp_code_zero_links_and_no_secret_leak(self) -> None:
+        self.mock_server.pending_items = [
+            {
+                "id": 21,
+                "email": "OtpUser@Example.COM",
+                "verify_code": "482916",
+                "expires_in_minutes": 15,
+                "confirm_token": "tok-legacy-21",
+                "confirm_url": "https://blog.example.com/brief/confirm?token=tok-legacy-21",
+                "unsubscribe_url": "https://blog.example.com/brief/unsubscribe?token=tok-unsub-21",
+            }
+        ]
+
+        captured_messages: list[tuple[int, Any]] = []
+
+        def fake_send_batch(batch: list[tuple[int, Any]]) -> list[int]:
+            captured_messages.extend(batch)
+            return [item_id for item_id, _msg in batch]
+
+        env = {
+            "BRIEF_WEB_API_BASE": self.mock_server.base_url,
+            "BRIEF_SYNC_TOKEN": self.token,
+            "EMAIL_ADDRESS": "sender@example.com",
+            "EMAIL_PASSWORD": "app-password-secret",
+            "SMTP_FROM": "sender@example.com",
+            "DAILY_BRIEF_ENV_FILE": str(self.root / "missing.env"),
+        }
+        with mock.patch.object(web_sync, "_send_messages_via_smtp", side_effect=fake_send_batch):
+            code, out, err = self._run_cli(["send-confirmations"], env)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out.strip(), "web_confirmations=ok fetched=1 sent=1 acked=1")
+        for sensitive in (
+            self.token,
+            "482916",
+            "otpuser@example.com",
+            "OtpUser@Example.COM",
+            "tok-legacy-21",
+            "tok-unsub-21",
+            "app-password-secret",
+        ):
+            self.assertNotIn(sensitive, out)
+            self.assertNotIn(sensitive, err)
+
+        self.assertEqual(self.mock_server.acked_ids, [21])
+        self.assertEqual(len(captured_messages), 1)
+        msg = captured_messages[0][1]
+        self.assertEqual(msg["From"], "sender@example.com")
+        self.assertEqual(msg["To"], "otpuser@example.com")
+        self.assertEqual(msg["Subject"], "每日大事与市场简报：你的订阅验证码")
+        self.assertTrue(msg["Date"])
+        self.assertTrue(msg["Message-ID"])
+        self.assertIsNone(msg["Auto-Submitted"])
+        self.assertIsNone(msg["List-Unsubscribe"])
+
+        parts = list(msg.iter_parts())
+        self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/html"])
+        plain_body = parts[0].get_content()
+        html_body = parts[1].get_content()
+        for body in (plain_body, html_body):
+            self.assertIn("482916", body)
+            self.assertIn("15 分钟", body)
+            self.assertNotIn("http://", body.lower())
+            self.assertNotIn("https://", body.lower())
+            self.assertNotIn("<a ", body.lower())
+            self.assertNotIn("href=", body.lower())
+
+    def test_build_verification_code_email_rejects_invalid_codes(self) -> None:
+        for bad_code in ("12345", "abcdef", "1234567", "", " 482916", "482916\n"):
+            with self.subTest(bad_code=bad_code):
+                with self.assertRaises(ValueError):
+                    web_sync.build_verification_code_email(
+                        sender="sender@example.com",
+                        recipient="reader@example.com",
+                        verify_code=bad_code,
+                    )
+
     def test_send_confirmations_empty_skips_smtp(self) -> None:
         self.mock_server.pending_items = []
         env = {

@@ -74,6 +74,7 @@ _SUBJECT_DATETIME_RE = re.compile(
 _SUBJECT_DATE_ONLY_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2})")
 _SCRIPT_BLOCK_RE = re.compile(r"(?is)<script\b[^>]*>.*?</script\s*>")
 _SCRIPT_OPEN_RE = re.compile(r"(?is)</?script\b[^>]*>")
+_VERIFY_CODE_RE = re.compile(r"^\d{6}$")
 
 
 class WebSyncError(RuntimeError):
@@ -388,6 +389,66 @@ def publish_brief(
     return {"issue_key": payload["issue_key"], "response": response}
 
 
+def build_verification_code_email(
+    *,
+    sender: str,
+    recipient: str,
+    verify_code: str,
+    expires_in_minutes: int = 15,
+) -> EmailMessage:
+    """构造无链接的 6 位数字订阅验证码邮件（纯事务通知，零 URL 与 <a> 标签）。"""
+
+    if not isinstance(verify_code, str) or not _VERIFY_CODE_RE.fullmatch(verify_code):
+        raise ValueError("invalid verify_code")
+    if isinstance(expires_in_minutes, bool) or not isinstance(expires_in_minutes, int) or expires_in_minutes <= 0:
+        minutes = 15
+    else:
+        minutes = expires_in_minutes
+
+    normalized_sender = normalize_sender(sender)
+    sender_domain = normalized_sender.rsplit("@", 1)[-1] if "@" in normalized_sender else None
+
+    message = EmailMessage()
+    message["From"] = normalized_sender
+    message["To"] = normalize_sender(recipient)
+    message["Subject"] = "每日大事与市场简报：你的订阅验证码"
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid(domain=sender_domain)
+
+    plain_body = (
+        "你好，\n\n"
+        "你正在订阅《每日大事与市场简报》，本次 6 位数字验证码为：\n\n"
+        f"{verify_code}\n\n"
+        f"有效期 {minutes} 分钟，请回到简报订阅页面填入这 6 位数字即可完成订阅，无需点击任何链接。\n"
+        "如果不是你本人操作，忽略这封邮件即可。\n"
+    )
+    message.set_content(plain_body)
+
+    html_body = (
+        "<!DOCTYPE html><html><body style=\"margin:0;padding:18px;background-color:#FFFFFF;"
+        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;"
+        'font-size:14px;line-height:1.75;color:#1F2937;">'
+        '<div style="max-width:520px;">'
+        '<p style="margin:0 0 12px 0;">你好，</p>'
+        '<p style="margin:0 0 14px 0;">你正在订阅《每日大事与市场简报》，本次订阅验证码如下：</p>'
+        '<div style="margin:16px 0;padding:14px 18px;background-color:#F8FAFC;'
+        'border:1px solid #E5E7EB;border-radius:8px;text-align:center;'
+        "font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
+        'font-size:28px;letter-spacing:6px;font-weight:700;color:#111827;">'
+        f"{verify_code}"
+        "</div>"
+        '<p style="margin:0 0 12px 0;">'
+        f"有效期 {minutes} 分钟，请回到简报订阅页面填入这 6 位数字即可完成订阅，无需点击任何链接。"
+        "</p>"
+        '<p style="margin:0;font-size:12px;color:#6B7280;">'
+        "如果不是你本人操作，忽略这封邮件即可。"
+        "</p>"
+        "</div></body></html>"
+    )
+    message.add_alternative(html_body, subtype="html")
+    return message
+
+
 def build_confirmation_email(
     *,
     sender: str,
@@ -563,16 +624,32 @@ def send_confirmations(
             invalid_count += 1
             continue
         raw_email = item.get("email")
+        raw_code = str(item.get("verify_code") or "").strip()
         confirm_url = item.get("confirm_url")
         unsubscribe_url = item.get("unsubscribe_url")
         try:
             recipient = normalize_sender(str(raw_email))
-            email_msg = build_confirmation_email(
-                sender=sender,
-                recipient=recipient,
-                confirm_url=str(confirm_url or ""),
-                unsubscribe_url=str(unsubscribe_url) if unsubscribe_url is not None else None,
-            )
+            if _VERIFY_CODE_RE.fullmatch(raw_code):
+                raw_expires = item.get("expires_in_minutes", 15)
+                try:
+                    expires_in_minutes = int(raw_expires)
+                    if isinstance(raw_expires, bool) or expires_in_minutes <= 0:
+                        expires_in_minutes = 15
+                except (TypeError, ValueError):
+                    expires_in_minutes = 15
+                email_msg = build_verification_code_email(
+                    sender=sender,
+                    recipient=recipient,
+                    verify_code=raw_code,
+                    expires_in_minutes=expires_in_minutes,
+                )
+            else:
+                email_msg = build_confirmation_email(
+                    sender=sender,
+                    recipient=recipient,
+                    confirm_url=str(confirm_url or ""),
+                    unsubscribe_url=str(unsubscribe_url) if unsubscribe_url is not None else None,
+                )
         except ValueError:
             invalid_count += 1
             continue
