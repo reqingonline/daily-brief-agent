@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll website pending subscription confirmations every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=false
+AccuracySec=15s
+Unit=daily-brief-web-confirm.service
+
+[Install]
+WantedBy=timers.target

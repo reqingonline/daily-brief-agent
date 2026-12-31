@@ -1,0 +1,19 @@
+[Unit]
+Description=Send pending website subscription confirmation emails
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=dailybrief
+Group=dailybrief
+WorkingDirectory=/opt/daily-brief-agent
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONPATH=/opt/daily-brief-agent/src
+EnvironmentFile=-/opt/daily-brief-agent/.env
+UMask=0077
+TimeoutStartSec=3min
+ExecStart=/opt/daily-brief-agent/.venv/bin/python -m daily_brief_agent.web_sync send-confirmations
+
+[Install]
+WantedBy=multi-user.target

@@ -11,8 +11,26 @@ MARKER="${DAILY_BRIEF_SUBSCRIPTION_MARKER:-$STATE_DIR/subscription-preflight.ok}
 MANAGER_MODULE="${BRIEF_SUBSCRIPTION_MODULE:-daily_brief_agent.gmail_subscription_manager}"
 IMAP_MANAGER_MODULE="${BRIEF_IMAP_SUBSCRIPTION_MODULE:-daily_brief_agent.imap_subscription_manager}"
 STATIC_PREFLIGHT_MODULE="${BRIEF_STATIC_PREFLIGHT_MODULE:-daily_brief_agent.static_preflight}"
+WEB_SYNC_MODULE="${BRIEF_WEB_SYNC_MODULE:-daily_brief_agent.web_sync}"
+UNSUBSCRIBE_URLS_FILE="${DAILY_BRIEF_UNSUBSCRIBE_MAP_FILE:-$STATE_DIR/web-unsubscribe-urls.json}"
 ENV_FILE="${DAILY_BRIEF_ENV_FILE:-$BASE_DIR/.env}"
 started="$(date +%s)"
+
+has_env_key() {
+  local key="$1"
+  local current="${!key:-}"
+  if [[ -n "$current" ]]; then
+    return 0
+  fi
+  if [[ -r "$ENV_FILE" ]]; then
+    local val
+    val="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" | tail -n 1 | cut -d '=' -f 2- | tr -d "\"'[:space:]\r" || true)"
+    if [[ -n "$val" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
 
 export PYTHONPATH="$BASE_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 if [[ ! -x "$PYTHON" ]]; then
@@ -56,6 +74,12 @@ case "$SUBSCRIPTION_MODE" in
     exit 1
     ;;
 esac
+
+if has_env_key BRIEF_WEB_API_BASE && has_env_key BRIEF_SYNC_TOKEN; then
+  if ! "$PYTHON" -m "$WEB_SYNC_MODULE" sync-subscribers --state "$STATE_FILE" --unsubscribe-urls-out "$UNSUBSCRIBE_URLS_FILE"; then
+    echo "web_sync_warning=subscriber_sync_failed" >&2
+  fi
+fi
 
 printf '%s\n' "$(date +%s)" > "$marker_tmp"
 chmod 600 "$marker_tmp"

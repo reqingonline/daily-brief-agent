@@ -47,6 +47,7 @@ FORBIDDEN_BASENAMES = {
     "gmail-command-journal.json",
     "imap-command-journal.json",
     "subscription-preflight.ok",
+    "web-unsubscribe-urls.json",
 }
 GENERATED_NAME_RE = re.compile(
     r"(?:sent-message|last-message|rejected-message|dry-run-message|source-bundle|editorial-context)-?.*\.(?:md|json)$",

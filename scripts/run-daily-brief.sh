@@ -31,7 +31,25 @@ AGY_RUNNER_MODULE="${BRIEF_AGY_RUNNER_MODULE:-daily_brief_agent.agy_runner}"
 CLAUDE_RUNNER_MODULE="${BRIEF_CLAUDE_RUNNER_MODULE:-daily_brief_agent.claude_runner}"
 OPENAI_COMPAT_RUNNER_MODULE="${BRIEF_OPENAI_COMPAT_RUNNER_MODULE:-daily_brief_agent.openai_compat_runner}"
 USAGE_BANNER_MODULE="${BRIEF_USAGE_BANNER_MODULE:-daily_brief_agent.usage_banner}"
+WEB_SYNC_MODULE="${BRIEF_WEB_SYNC_MODULE:-daily_brief_agent.web_sync}"
+ENV_FILE="${DAILY_BRIEF_ENV_FILE:-$BASE_DIR/.env}"
 TOTAL_START="$(date +%s)"
+
+has_env_key() {
+  local key="$1"
+  local current="${!key:-}"
+  if [[ -n "$current" ]]; then
+    return 0
+  fi
+  if [[ -r "$ENV_FILE" ]]; then
+    local val
+    val="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" | tail -n 1 | cut -d '=' -f 2- | tr -d "\"'[:space:]\r" || true)"
+    if [[ -n "$val" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
 
 export PYTHONPATH="$BASE_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -350,5 +368,12 @@ echo "smtp_seconds=$(( $(date +%s) - stage_start ))"
 if [[ "${DAILY_BRIEF_DRY_RUN:-0}" != "1" ]]; then
   install -m 600 "$last_output" "$LOG_DIR/last-message-$timestamp.md"
   install -m 600 "$last_output" "$LOG_DIR/sent-message-$timestamp.md"
+  if has_env_key BRIEF_WEB_API_BASE && has_env_key BRIEF_SYNC_TOKEN; then
+    stage_start="$(date +%s)"
+    if ! "$PYTHON" -m "$WEB_SYNC_MODULE" publish --message "$last_output"; then
+      echo "web_sync_warning=publish_failed" >&2
+    fi
+    echo "web_publish_seconds=$(( $(date +%s) - stage_start ))"
+  fi
 fi
 echo "total_seconds=$(( $(date +%s) - TOTAL_START ))"
