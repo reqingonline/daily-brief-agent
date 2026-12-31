@@ -25,7 +25,7 @@ description: Guide any AI coding agent to probe available LLM CLIs or OpenAI-com
    - `claude`：推荐当前账号主力 Sonnet/Opus 模型（仅放行 `WebSearch,WebFetch`）。
    - `codex`：选用账号可用推理模型并设 `CODEX_REASONING_EFFORT=high`。
    - `openai_compat`：确认 `OPENAI_API_BASE`、`OPENAI_MODEL`，并将 `OPENAI_API_KEY` 仅写入 `600` 权限 `.env`。
-2. **订阅模式**：单人/固定名单首选 `DAILY_BRIEF_SUBSCRIPTION_MODE=static`；需自动处理订阅/退订邮件则选 `gmail`。
+2. **订阅模式**：需要他人发信 `订阅`/`退订` 自动生效首选 `DAILY_BRIEF_SUBSCRIPTION_MODE=imap`（直接复用应用密码，免 Google Cloud OAuth）；仅个人固定收件人选 `static`；需 Gmail API 标签管理再选 `gmail`。
 3. **发信与收件**：SMTP 主机/端口（常用 `465` SSL）、发件邮箱、应用专用密码/授权码、收件邮箱列表。
 4. **发信时段**：默认 Asia/Shanghai `06:00` 与 `18:00`（预检提前 15 分钟：`05:45` 与 `17:45`）。说明 `>= 17:00` 自动视为晚间版并省略“历史上的今天”。
 

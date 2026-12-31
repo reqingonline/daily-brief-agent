@@ -12,6 +12,13 @@
 - 验证：<测试、校验或未验证边界>
 ```
 
+## 2026-12-31 · feat: add zero-OAuth IMAP automatic subscription manager
+
+- 提交：随本 PR 提交
+- 栏目/模块：订阅预检、IMAP 自动订阅/退订管理、回信文案、隐私扫描与部署文档
+- 更新：新增 `imap_subscription_manager.py`，直接复用 `.env` 中的邮箱应用专用密码以只读 `INBOX`（`readonly=True` + `BODY.PEEK`）扫描近 7 天精确 `订阅`/`退订` 来信，复用 `sender_is_safe`、`exact_command`、`CommandJournal` 与 `SubscriberStore` 实现免 Google Cloud OAuth 的自动增删订阅与 SMTP 确认回信；更新自动回复文案至 `北京时间 06:00、18:00`；在 `run-subscription-preflight.sh` 支持 `DAILY_BRIEF_SUBSCRIPTION_MODE=imap`，并将 `imap-command-journal.json` 纳入隐私扫描黑名单。
+- 验证：新增 `tests/test_imap_subscription_manager.py` 覆盖只读抓取、附件忽略、发件人过滤、订阅/退订与幂等性；通过本地与 Linux 生产主机完整测试、真实 Gmail IMAP 预检验证及 `privacy_scan.py`。
+
 ## 2026-12-31 · feat: add multi-provider AI backends, quality fixes, and agent setup skill
 
 - 提交：随本 PR 提交

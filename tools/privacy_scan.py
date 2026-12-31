@@ -45,6 +45,7 @@ FORBIDDEN_BASENAMES = {
     "client_secret.json",
     "daily-brief-subscribers.json",
     "gmail-command-journal.json",
+    "imap-command-journal.json",
     "subscription-preflight.ok",
 }
 GENERATED_NAME_RE = re.compile(
