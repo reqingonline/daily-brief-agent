@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import html
+import json
 import os
+import re
 import smtplib
 import ssl
 import sys
@@ -11,7 +14,8 @@ from datetime import datetime
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from .subscriber_store import StateError, normalize_sender
 
@@ -25,6 +29,7 @@ _ALLOWED_ENV_KEYS = {
     "EMAIL_SMTP_PORT",
     "SMTP_FROM",
     "DAILY_BRIEF_SUBJECT",
+    "DAILY_BRIEF_UNSUBSCRIBE_MAP_FILE",
 }
 
 
@@ -141,16 +146,83 @@ def _looks_like_html(content: str) -> bool:
     return sample.startswith("<!doctype html") or "<html" in sample[:500] or "<body" in sample[:500]
 
 
-def build_message(sender: str, recipient: str, content: str, subject: str) -> EmailMessage:
+def _is_safe_http_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def load_unsubscribe_urls(path: str | Path | None) -> dict[str, str]:
+    """Optionally load a local `{email: unsubscribe_url}` map; fail-open on errors."""
+
+    if path is None:
+        return {}
+    map_path = Path(path)
+    if not map_path.is_file():
+        return {}
+    try:
+        raw = json.loads(map_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str] = {}
+    for raw_email, raw_url in raw.items():
+        if not isinstance(raw_email, str) or not _is_safe_http_url(raw_url):
+            continue
+        try:
+            result[normalize_sender(raw_email)] = str(raw_url).strip()
+        except ValueError:
+            continue
+    return result
+
+
+def _append_html_unsubscribe_footer(content: str, unsubscribe_url: str) -> str:
+    escaped_url = html.escape(unsubscribe_url, quote=True)
+    footer = (
+        '<div style="max-width:760px;margin:20px auto 0 auto;padding-top:12px;'
+        'border-top:1px solid #E5E7EB;font-size:12px;color:#6B7280;text-align:center;">'
+        f'如不再希望接收本简报，可点击 <a href="{escaped_url}" style="color:#4B5563;">一键退订</a>。'
+        "</div>\n"
+    )
+    match = re.search(r"</body\s*>", content, flags=re.IGNORECASE)
+    if match:
+        return content[: match.start()] + footer + content[match.start() :]
+    return content + footer
+
+
+def build_message(
+    sender: str,
+    recipient: str,
+    content: str,
+    subject: str,
+    *,
+    unsubscribe_url: str | None = None,
+) -> EmailMessage:
     message = EmailMessage()
     message["From"] = normalize_sender(sender)
     message["To"] = normalize_sender(recipient)
     message["Subject"] = subject
+    safe_unsub = unsubscribe_url.strip() if _is_safe_http_url(unsubscribe_url) else ""
+    if safe_unsub:
+        message["List-Unsubscribe"] = f"<{safe_unsub}>"
     if _looks_like_html(content):
-        message.set_content(html_to_text(content))
-        message.add_alternative(content, subtype="html")
+        plain_body = html_to_text(content)
+        html_body = content
+        if safe_unsub:
+            plain_body = f"{plain_body.rstrip()}\n\n---\n一键退订：{safe_unsub}\n"
+            html_body = _append_html_unsubscribe_footer(content, safe_unsub)
+        message.set_content(plain_body)
+        message.add_alternative(html_body, subtype="html")
     else:
-        message.set_content(content)
+        plain_body = content
+        if safe_unsub:
+            plain_body = f"{content.rstrip()}\n\n---\n一键退订：{safe_unsub}\n"
+        message.set_content(plain_body)
     return message
 
 
@@ -195,7 +267,13 @@ def _smtp_config() -> tuple[str, int, str, str, str]:
     return host, port, username, password, normalize_sender(sender)
 
 
-def send_all(recipients: list[str], content: str, subject: str) -> tuple[int, int]:
+def send_all(
+    recipients: list[str],
+    content: str,
+    subject: str,
+    *,
+    unsubscribe_urls: Mapping[str, str] | None = None,
+) -> tuple[int, int]:
     host, port, username, password, sender = _smtp_config()
     context = ssl.create_default_context()
     success = 0
@@ -213,7 +291,10 @@ def send_all(recipients: list[str], content: str, subject: str) -> tuple[int, in
         client.login(username, password)
         for recipient in recipients:
             try:
-                client.send_message(build_message(sender, recipient, content, subject))
+                unsub_url = unsubscribe_urls.get(recipient) if unsubscribe_urls else None
+                client.send_message(
+                    build_message(sender, recipient, content, subject, unsubscribe_url=unsub_url)
+                )
                 success += 1
             except Exception:
                 failed += 1
@@ -255,8 +336,20 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     subject, content = split_subject_body(generated, fallback_subject)
+    unsub_map_setting = os.environ.get("DAILY_BRIEF_UNSUBSCRIBE_MAP_FILE", "").strip()
+    unsub_map_path = (
+        Path(unsub_map_setting)
+        if unsub_map_setting
+        else args.recipient_file.parent / "web-unsubscribe-urls.json"
+    )
+    unsubscribe_urls = load_unsubscribe_urls(unsub_map_path)
     try:
-        success, failed = send_all(recipients, content, subject)
+        success, failed = send_all(
+            recipients,
+            content,
+            subject,
+            unsubscribe_urls=unsubscribe_urls or None,
+        )
     except Exception:
         print("smtp_send_error=transport_failed", file=sys.stderr)
         return 1
