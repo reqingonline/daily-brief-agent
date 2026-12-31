@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-LATE_EDITION_HOUR = "17"
+LATE_EDITION_START_HOUR = 17
 _ENGLISH_LEAK_PATTERNS = (
     re.compile(r"\breportedly\b", re.IGNORECASE),
     re.compile(r"\bas of (?:generation|writing) time\b", re.IGNORECASE),
@@ -25,6 +25,15 @@ _ENGLISH_LEAK_PATTERNS = (
     re.compile(r"\bchokepoint\b", re.IGNORECASE),
 )
 _FUTURES_MARKET_KEYS = ("ZC=F", "ZW=F", "ZS=F", "GC=F", "SI=F", "HG=F")
+_MAX_BARE_HOMEPAGE_LINKS = 2
+_DIRECT_LINK_SECTIONS = (
+    "全球重大事件",
+    "事实核查",
+    "国际关系观察",
+    "权威智库报告",
+    "国际战争观察",
+    "历史上的今天",
+)
 _OFFICIAL_EARNINGS_DOMAINS = {
     "sec.gov",
     "apple.com",
@@ -85,6 +94,8 @@ class StructureParser(HTMLParser):
             href = dict(attrs).get("href")
             if href:
                 self.links.append(href)
+                if self._section is not None:
+                    self._section["links"].append(href)
                 if self._heading == "h3":
                     self._h3_links.append(href)
                 elif self._item is not None:
@@ -108,6 +119,7 @@ class StructureParser(HTMLParser):
                 "h3_count": 0,
                 "li_count": 0,
                 "items": [],
+                "links": [],
             }
             self.sections.append(self._section)
         elif tag == "h3" and value and self._section is not None:
@@ -169,6 +181,21 @@ def _source_quality_errors(section_name: str, section: dict[str, Any]) -> list[s
     return errors
 
 
+def _bare_homepage_links(sections: list[dict[str, Any]]) -> list[str]:
+    bare: list[str] = []
+    for section in sections:
+        if not any(name in section["name"] for name in _DIRECT_LINK_SECTIONS):
+            continue
+        for link in section.get("links", []):
+            try:
+                parsed = urlparse(str(link))
+            except ValueError:
+                continue
+            if parsed.scheme in {"http", "https"} and parsed.path in {"", "/"} and not parsed.query:
+                bare.append(str(link))
+    return bare
+
+
 def _earnings_section_content(content: str) -> str:
     match = re.search(
         r"<h2\b[^>]*>.*?股票与指数.*?</h2>(.*?)(?=<h2\b|</body\b|</html\b)",
@@ -221,7 +248,9 @@ def validate(content: str, local_date: date) -> list[str]:
 
     parser = StructureParser()
     parser.feed(content)
-    history_suppressed = subject_match is not None and subject_match.group("hour") == LATE_EDITION_HOUR
+    history_suppressed = (
+        subject_match is not None and int(subject_match.group("hour")) >= LATE_EDITION_START_HOUR
+    )
     # Fact-checking is conditional: the prompt explicitly allows omitting the
     # section when there is no suitable high-impact claim to verify. If the
     # section is present, its content remains part of the generated brief and
@@ -268,6 +297,9 @@ def validate(content: str, local_date: date) -> list[str]:
 
     if any("news.google.com" in link.casefold() for link in parser.links):
         errors.append("google_news_link_present")
+    bare_links = _bare_homepage_links(parser.sections)
+    if len(bare_links) > _MAX_BARE_HOMEPAGE_LINKS:
+        errors.append(f"bare_homepage_links_excessive:{len(bare_links)}")
     if any("X 平台" in section["name"] or "微博" in section["name"] for section in parser.sections):
         errors.append("cancelled_social_section_present")
     if re.search(r"作者\s*[：:]\s*[^<\n]{0,30}(?:编辑与研究团队|研究团队|作者不详|未知作者)", content):

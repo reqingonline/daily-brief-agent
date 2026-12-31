@@ -13,21 +13,21 @@ sudo -u dailybrief /opt/daily-brief-agent/.venv/bin/python -m pip install --upgr
 sudo -u dailybrief /opt/daily-brief-agent/.venv/bin/python -m pip install -e /opt/daily-brief-agent
 ```
 
-Codex CLI 必须由 `dailybrief` 用户安装并完成认证。认证信息属于该用户的私有运行状态，不应放进仓库或 `.env`。如果 `codex` 不在 systemd 默认 PATH 中，可在 `.env` 中设置 `CODEX_BIN` 为绝对可执行文件路径。
+所选模型后端的 CLI（如 `agy`、`claude`、`codex`）须由运行服务的同一系统用户安装并完成认证；若使用 `openai_compat`（DeepSeek / OpenRouter / OpenAI 等 HTTP API），只需将 `OPENAI_API_KEY` 写入 `600` 权限的 `.env`，无需额外 CLI 登录。认证信息与密钥属于私有运行状态，严禁放进仓库。如果 CLI 不在 systemd 默认 PATH 中，可在 `.env` 中设置 `AGY_BIN` / `CLAUDE_BIN` / `CODEX_BIN` 为绝对路径。
 
 ## 2. 创建运行配置
 
 ```bash
 sudo -u dailybrief cp /opt/daily-brief-agent/.env.example /opt/daily-brief-agent/.env
-sudo -u dailybrief cp /opt/daily-brief-agent/config/codex-runtime.env.example /opt/daily-brief-agent/config/codex-runtime.env
+sudo -u dailybrief cp /opt/daily-brief-agent/config/agent-runtime.env.example /opt/daily-brief-agent/config/agent-runtime.env
 sudo -u dailybrief cp /opt/daily-brief-agent/state/subscribers.example.json /opt/daily-brief-agent/state/daily-brief-subscribers.json
-sudo chmod 600 /opt/daily-brief-agent/.env /opt/daily-brief-agent/config/codex-runtime.env /opt/daily-brief-agent/state/daily-brief-subscribers.json
+sudo chmod 600 /opt/daily-brief-agent/.env /opt/daily-brief-agent/config/agent-runtime.env /opt/daily-brief-agent/state/daily-brief-subscribers.json
 ```
 
 编辑上述三个文件：
 
-- `.env`：Gmail 所有者、SMTP 服务器、账号和应用密码；
-- `config/codex-runtime.env`：Codex 模型与推理强度；
+- `.env`：发信 SMTP 服务器、账号与应用专用密码、`DAILY_BRIEF_SUBSCRIPTION_MODE`（固定名单用 `static`，邮件命令管理用 `gmail`），以及可选的 `OPENAI_API_KEY` / CLI 绝对路径；
+- `config/agent-runtime.env`：按手头可用工具设置 `AGENT_PROVIDER`（`agy` / `claude` / `codex` / `openai_compat`）与对应模型参数（脚本同时向后兼容 `config/agy-runtime.env` 与 `config/codex-runtime.env`）；
 - `state/daily-brief-subscribers.json`：初始订阅者；`owner` 必须与 `GMAIL_OWNER` 一致。
 
 每次修改后运行：
@@ -63,7 +63,7 @@ sudo -u dailybrief /opt/daily-brief-agent/.venv/bin/python -m daily_brief_agent.
 
 程序只需要 `gmail.modify`，用于读取精确订阅/退订命令、回复结果和添加已处理标签。不要授予不必要的更高权限。
 
-如果不需要邮件订阅管理，可以自行维护订阅状态，并在生成前 30 分钟内将当前 Unix 时间原子写入 `state/subscription-preflight.ok`。
+如果不需要 Gmail 邮件订阅管理，只需在 `.env` 设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=static`，预检脚本会自动校验 `state/daily-brief-subscribers.json` 结构合法性与非空收件人，并原子写入 `state/subscription-preflight.ok`，无需配置任何 OAuth 凭据。
 
 ## 4. 先做不发信验收
 
@@ -97,8 +97,8 @@ systemctl list-timers --all daily-brief-subscription.timer daily-brief-agent.tim
 
 默认时间（Asia/Shanghai）：
 
-- 04:45、16:45：订阅预检；
-- 05:00、17:00：开始生成；
+- 05:45、17:45：订阅预检；
+- 06:00、18:00：开始生成；
 - 通过校验后立即发送。
 
 ## 6. 监控

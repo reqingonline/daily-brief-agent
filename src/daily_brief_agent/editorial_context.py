@@ -239,11 +239,12 @@ def render_context(
     if not briefs:
         lines.append("- 尚无可用的已发送邮件记录。")
     for brief_index, brief in enumerate(briefs):
-        relevant = (
-            ("全球重大事件", "事实核查", "权威智库报告", "国际战争观察")
-            if brief_index < 6
-            else ("事实核查", "权威智库报告")
-        )
+        if brief_index < 3:
+            relevant = ("全球重大事件", "事实核查", "权威智库报告", "国际战争观察", "历史上的今天")
+        elif brief_index < 6:
+            relevant = ("全球重大事件", "事实核查", "权威智库报告", "国际战争观察")
+        else:
+            relevant = ("事实核查", "权威智库报告")
         lines.extend(["", f"### {brief['subject']}"])
         item_count = 0
         for section in brief["sections"]:

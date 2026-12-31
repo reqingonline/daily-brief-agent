@@ -39,6 +39,8 @@ RUNTIME_DIRS = {"logs", "secrets", "workspace", "backups", ".venv", "__pycache__
 FORBIDDEN_BASENAMES = {
     ".env",
     "codex-runtime.env",
+    "agy-runtime.env",
+    "agent-runtime.env",
     "token.json",
     "client_secret.json",
     "daily-brief-subscribers.json",

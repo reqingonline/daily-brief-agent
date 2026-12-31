@@ -12,6 +12,18 @@
 - 验证：<测试、校验或未验证边界>
 ```
 
+## 2026-12-31 · feat: add multi-provider AI backends, quality fixes, and agent setup skill
+
+- 提交：随本 PR 提交
+- 栏目/模块：模型后端调度（agy / claude / codex / openai_compat）、静态订阅预检、顶部 Token 统计栏、Yahoo 行情与玉米单位、历史上的今天跨期去重、直链质量闸门、18:00 晚间版定时与 AI 部署技能
+- 更新：
+  1. 新增可插拔多模型后端支持：Antigravity CLI（`agy_runner.py`，stream-json stdin 与会话级最小只读联网权限）、Claude Code CLI（`claude_runner.py`，仅放行 `WebSearch,WebFetch`）、任意 OpenAI 兼容 HTTP API（`openai_compat_runner.py`，纯标准库适配 DeepSeek / OpenRouter / OpenAI / 通义 / Kimi 等），并保持原有 Codex CLI 完全兼容；新增通用配置模板 `config/agent-runtime.env.example` 与 `config/agy-runtime.env.example`。
+  2. 新增免 Gmail OAuth 的静态收件人预检模式（`static_preflight.py` + `DAILY_BRIEF_SUBSCRIPTION_MODE=static`），以及校验通过后自动注入邮件顶部的全口径 Token 与耗时统计栏（`usage_banner.py`）。
+  3. 修复 Yahoo Finance `range=5d` 误用 5 日前 `chartPreviousClose` 导致单日涨跌幅失真及玉米期货 `ZC=F` 单位误作“美元/蒲式耳”的问题（改为 `range=1d` + 多日收盘防御取倒数第二日 + “美分/蒲式耳”）。
+  4. 修复 `editorial_context.py` 未把最近已发邮件中的“历史上的今天”送入去重上下文的问题；修复 `validate_brief.py` 晚间版硬编码 `hour == "17"` 与 `>= 17` 不一致的问题；新增裸首页链接上限拦截（`bare_homepage_links_excessive`）并强化提示词直链复用规则；默认 systemd 模板调整为 `05:45`/`17:45` 预检、`06:00`/`18:00` 生成。
+  5. 新增 `AGENTS.md` 与 `.agents/skills/daily-brief-deploy/SKILL.md`，让任意 AI 助手读取后可根据用户手头 CLI/API 自动选型部署；同步更新 `README.md`、`README.en.md`、`docs/deployment.md`、`docs/model-design.md` 及隐私扫描黑名单。
+- 验证：新增多后端（agy / claude / openai_compat）、静态预检、顶部 Token 统计栏、Yahoo 1 日昨收与玉米单位、历史去重、18:00 晚间版和裸首页拦截回归测试；通过 `compileall`、完整 `unittest`、`bash -n scripts/*.sh` 与 `python tools/privacy_scan.py`。
+
 ## 2026-08-31 · feat: move daily brief to 05:00 and 17:00 China time
 
 - 提交：`9d63744`

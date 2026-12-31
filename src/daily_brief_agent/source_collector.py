@@ -337,7 +337,7 @@ MARKET_SYMBOLS = [
 STOCK_WATCHLIST = [item for item in MARKET_SYMBOLS if item.get("kind") == "stock"]
 
 FUTURES_SYMBOLS = [
-    {"key": "玉米期货", "display_name": "玉米", "group": "国际粮食", "yahoo": "ZC=F", "unit": "美元/蒲式耳", "kind": "futures"},
+    {"key": "玉米期货", "display_name": "玉米", "group": "国际粮食", "yahoo": "ZC=F", "unit": "美分/蒲式耳", "kind": "futures"},
     {"key": "小麦期货", "display_name": "小麦", "group": "国际粮食", "yahoo": "ZW=F", "unit": "美分/蒲式耳", "kind": "futures"},
     {"key": "大豆期货", "display_name": "大豆", "group": "国际粮食", "yahoo": "ZS=F", "unit": "美分/蒲式耳", "kind": "futures"},
     {"key": "黄金期货", "display_name": "黄金", "group": "贵金属", "yahoo": "GC=F", "unit": "美元/金衡盎司", "kind": "futures"},
@@ -751,7 +751,20 @@ def parse_yahoo_quote(
     if not isinstance(meta, dict) or not isinstance(meta.get("regularMarketPrice"), (int, float)):
         raise ValueError("yahoo_price_missing")
     price = float(meta["regularMarketPrice"])
-    previous = meta.get("chartPreviousClose")
+    previous = meta.get("previousClose") or meta.get("regularMarketPreviousClose")
+    if not isinstance(previous, (int, float)):
+        indicators = rows[0].get("indicators")
+        quote_list = indicators.get("quote") if isinstance(indicators, dict) else None
+        raw_closes = (
+            quote_list[0].get("close")
+            if isinstance(quote_list, list) and quote_list and isinstance(quote_list[0], dict)
+            else None
+        )
+        valid_closes = [float(c) for c in (raw_closes or []) if isinstance(c, (int, float))]
+        if len(valid_closes) >= 2:
+            previous = valid_closes[-2]
+        else:
+            previous = meta.get("chartPreviousClose")
     change = price - float(previous) if isinstance(previous, (int, float)) else None
     change_pct = change / float(previous) * 100 if change is not None and previous else None
     market_time = meta.get("regularMarketTime")
@@ -889,7 +902,7 @@ def collect_markets(errors: list[dict[str, str]]) -> dict[str, Any]:
         if not item.get("yahoo"):
             continue
         yahoo_symbol = urllib.parse.quote(item["yahoo"], safe="")
-        yahoo_url = f"https://query2.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?range=5d&interval=1d"
+        yahoo_url = f"https://query2.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?range=1d&interval=1d"
         try:
             row = parse_yahoo_quote(fetch_json(yahoo_url), key, item)
             row["source_url"] = yahoo_url

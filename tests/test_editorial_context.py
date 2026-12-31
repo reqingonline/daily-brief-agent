@@ -123,6 +123,23 @@ class EditorialContextTests(unittest.TestCase):
         self.assertIn("旧版智库摘要", rendered)
         self.assertIn("https://example.org/legacy", rendered)
 
+    def test_render_context_includes_recent_history_section_for_dedup(self):
+        mail = """Subject: 每日大事与市场简报 - 2026-12-31 06:00 中国时间
+<html><body>
+<h2>十、历史上的今天（12月31日）</h2>
+<h3>1879年：爱迪生公开展示白炽灯</h3>
+<p><a href="https://americanhistory.si.edu/example">来源</a></p>
+</body></html>"""
+        parsed = context.parse_brief(mail, "sent-message-20261231-060000.md")
+        rendered = context.render_context(
+            context.edition_context(datetime(2026, 12, 31, 6, 0, tzinfo=ZoneInfo("Asia/Shanghai"))),
+            [parsed],
+            [],
+            [],
+        )
+        self.assertIn("1879年：爱迪生公开展示白炽灯", rendered)
+        self.assertIn("https://americanhistory.si.edu/example", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
