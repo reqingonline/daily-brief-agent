@@ -20,8 +20,9 @@
 
 ## 2. 订阅与发信模式选择
 
-- **个人自用 / 固定名单（推荐起步）**：在 `.env` 设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=static`，免配 Gmail OAuth；预检脚本会校验 `state/daily-brief-subscribers.json` 结构合法性并刷新预检标记。
-- **公开邮件订阅/退订命令**：设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=gmail`，按 `docs/deployment.md` 配置最小权限 `gmail.modify` OAuth。
+- **零 OAuth 自动订阅/退订（推荐，适用于任意 IMAP/SMTP 邮箱）**：在 `.env` 设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=imap`，直接复用 `EMAIL_ADDRESS` 与 `EMAIL_PASSWORD`（应用专用密码/授权码），以只读 `BODY.PEEK` 扫描 `订阅`/`退订` 来信并自动维护名单与回信确认，无需 Google Cloud OAuth。
+- **固定收件人名单（最简个人模式）**：设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=static`，只校验 `state/daily-brief-subscribers.json` 结构合法性并刷新预检标记。
+- **Gmail OAuth API 模式**：设置 `DAILY_BRIEF_SUBSCRIPTION_MODE=gmail`，按 `docs/deployment.md` 配置最小权限 `gmail.modify` OAuth。
 
 ## 3. 核心工程红线（严禁违反）
 

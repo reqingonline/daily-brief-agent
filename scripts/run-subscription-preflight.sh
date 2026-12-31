@@ -9,6 +9,7 @@ STATE_DIR="${DAILY_BRIEF_STATE_DIR:-$BASE_DIR/state}"
 STATE_FILE="${DAILY_BRIEF_STATE_FILE:-$STATE_DIR/daily-brief-subscribers.json}"
 MARKER="${DAILY_BRIEF_SUBSCRIPTION_MARKER:-$STATE_DIR/subscription-preflight.ok}"
 MANAGER_MODULE="${BRIEF_SUBSCRIPTION_MODULE:-daily_brief_agent.gmail_subscription_manager}"
+IMAP_MANAGER_MODULE="${BRIEF_IMAP_SUBSCRIPTION_MODULE:-daily_brief_agent.imap_subscription_manager}"
 STATIC_PREFLIGHT_MODULE="${BRIEF_STATIC_PREFLIGHT_MODULE:-daily_brief_agent.static_preflight}"
 ENV_FILE="${DAILY_BRIEF_ENV_FILE:-$BASE_DIR/.env}"
 started="$(date +%s)"
@@ -35,6 +36,12 @@ case "$SUBSCRIPTION_MODE" in
   static)
     if ! "$PYTHON" -m "$STATIC_PREFLIGHT_MODULE" --state "$STATE_FILE"; then
       echo "subscription_preflight_error=static_state_failed" >&2
+      exit 1
+    fi
+    ;;
+  imap)
+    if ! "$PYTHON" -m "$IMAP_MANAGER_MODULE" --state "$STATE_FILE" --journal "$STATE_DIR/imap-command-journal.json"; then
+      echo "subscription_preflight_error=imap_manager_failed" >&2
       exit 1
     fi
     ;;
