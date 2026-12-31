@@ -299,10 +299,10 @@ class WebSyncTests(unittest.TestCase):
         self.assertEqual(len(captured_messages), 2)
         first_msg = captured_messages[0][1]
         self.assertEqual(first_msg["To"], "alice@example.com")
-        self.assertEqual(
-            first_msg["List-Unsubscribe"],
-            "<https://blog.example.com/brief/unsubscribe?token=tok-unsub-11>",
-        )
+        self.assertIsNone(first_msg["Auto-Submitted"])
+        self.assertIsNone(first_msg["List-Unsubscribe"])
+        self.assertTrue(first_msg["Date"])
+        self.assertTrue(first_msg["Message-ID"])
         parts = list(first_msg.iter_parts())
         self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/html"])
         self.assertIn("24 小时", parts[0].get_content())

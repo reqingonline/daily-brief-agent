@@ -30,6 +30,7 @@ import ssl
 import sys
 from datetime import datetime
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -394,66 +395,63 @@ def build_confirmation_email(
     confirm_url: str,
     unsubscribe_url: str | None = None,
 ) -> EmailMessage:
-    """构造中文 Double Opt-In 订阅确认邮件（同时提供纯文本与 HTML 版本）。"""
+    """构造中文 Double Opt-In 订阅确认邮件（克制自然排版，提升主收件箱直达率）。"""
 
     if not _is_safe_http_url(confirm_url):
         raise ValueError("invalid confirm_url")
     safe_unsub = unsubscribe_url.strip() if _is_safe_http_url(unsubscribe_url) else ""
 
-    message = EmailMessage()
-    message["From"] = normalize_sender(sender)
-    message["To"] = normalize_sender(recipient)
-    message["Subject"] = "请确认订阅《每日大事与市场简报》"
-    message["Auto-Submitted"] = "auto-generated"
-    if safe_unsub:
-        message["List-Unsubscribe"] = f"<{safe_unsub}>"
+    normalized_sender = normalize_sender(sender)
+    sender_domain = normalized_sender.rsplit("@", 1)[-1] if "@" in normalized_sender else None
 
+    message = EmailMessage()
+    message["From"] = normalized_sender
+    message["To"] = normalize_sender(recipient)
+    message["Subject"] = "请确认订阅：每日大事与市场简报"
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid(domain=sender_domain)
+
+    clean_confirm = confirm_url.strip()
     plain_lines = [
         "你好，",
         "",
-        "我们收到了你订阅《每日大事与市场简报》的请求。",
-        "请在 24 小时内点击下方确认链接完成订阅（确认后将从下一期开始发送早间版与晚间版）：",
+        "刚收到你在网站提交的《每日大事与市场简报》订阅申请。",
+        "为确认是本人操作，请在 24 小时内打开下面这个链接完成确认：",
         "",
-        confirm_url.strip(),
+        clean_confirm,
         "",
-        "如果这不是你本人发起的请求，直接忽略本邮件即可，我们不会向你发送任何简报。",
+        "确认后，下一期（每日 06:00 早间版 / 18:00 晚间版）会自动发到这个邮箱。",
+        "如果不是你本人提交的，直接忽略这封邮件即可。",
     ]
     if safe_unsub:
-        plain_lines.extend(["", f"你也可以随时点击此处取消/退订：{safe_unsub}"])
+        plain_lines.extend(["", f"后续如需取消订阅，随时打开：{safe_unsub}"])
     message.set_content("\n".join(plain_lines) + "\n")
 
-    escaped_confirm = html.escape(confirm_url.strip(), quote=True)
+    escaped_confirm = html.escape(clean_confirm, quote=True)
     unsub_block = ""
     if safe_unsub:
         escaped_unsub = html.escape(safe_unsub, quote=True)
         unsub_block = (
-            '<p style="margin:16px 0 0 0;font-size:12px;color:#6B7280;">'
-            f'如需取消或后续退订，可随时点击：<a href="{escaped_unsub}" style="color:#4B5563;">一键退订</a>'
+            '<p style="margin:18px 0 0 0;font-size:12px;color:#6B7280;">'
+            f'后续如需取消订阅，可随时点此 <a href="{escaped_unsub}" style="color:#4B5563;">退订</a>。'
             "</p>"
         )
 
     html_body = (
-        "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background-color:#F9FAFB;"
-        "font-family:Arial,'PingFang SC','Microsoft YaHei',sans-serif;color:#111827;\">"
-        '<div style="max-width:560px;margin:0 auto;background-color:#FFFFFF;'
-        'border:1px solid #E5E7EB;border-radius:8px;padding:24px;">'
-        '<h1 style="margin:0 0 12px 0;font-size:18px;line-height:1.4;color:#111827;">'
-        "请确认订阅《每日大事与市场简报》"
-        "</h1>"
-        '<p style="margin:0 0 14px 0;font-size:14px;line-height:1.7;color:#374151;">'
-        "我们收到了你在网站提交的邮件订阅申请。为避免他人误填，请在 <strong>24 小时内</strong>"
-        "点击下方按钮完成确认；确认后，你将从下一期开始收到早间版与晚间版简报。"
+        "<!DOCTYPE html><html><body style=\"margin:0;padding:18px;background-color:#FFFFFF;"
+        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;"
+        'font-size:14px;line-height:1.75;color:#1F2937;">'
+        '<div style="max-width:560px;">'
+        '<p style="margin:0 0 12px 0;">你好，</p>'
+        '<p style="margin:0 0 12px 0;">'
+        "刚收到你在网站提交的《每日大事与市场简报》订阅申请。为确认是本人操作，请在 24 小时内点击下方链接完成确认："
         "</p>"
-        '<p style="margin:20px 0;">'
-        f'<a href="{escaped_confirm}" style="display:inline-block;padding:10px 20px;'
-        'background-color:#111827;color:#FFFFFF;text-decoration:none;border-radius:6px;'
-        'font-size:14px;font-weight:600;">确认订阅</a>'
+        '<p style="margin:16px 0;word-break:break-all;">'
+        f'<a href="{escaped_confirm}" style="color:#0F3D6E;text-decoration:underline;">'
+        f"{escaped_confirm}</a>"
         "</p>"
-        '<p style="margin:0 0 12px 0;font-size:12px;line-height:1.6;color:#6B7280;word-break:break-all;">'
-        f"如果按钮无法点击，请复制以下链接到浏览器打开：<br>{escaped_confirm}"
-        "</p>"
-        '<p style="margin:16px 0 0 0;font-size:12px;line-height:1.6;color:#6B7280;">'
-        "如果这不是你本人的操作，忽略本邮件即可，我们不会将你的邮箱加入发送名单。"
+        '<p style="margin:0 0 12px 0;">'
+        "确认后，下一期（每日 06:00 早间版 / 18:00 晚间版）会自动发到这个邮箱。如果不是你本人提交的，直接忽略即可。"
         "</p>"
         f"{unsub_block}"
         "</div></body></html>"
