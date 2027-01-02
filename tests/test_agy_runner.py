@@ -393,12 +393,10 @@ esac
         self.assertIn("gemini-helium-xhigh", updated)
         # 191,733 + 120,000 + 59,880 = 371,613（含缓存全口径）
         self.assertIn("371,613", updated)
-        self.assertIn("新增输入 191,733", updated)
-        self.assertIn("缓存命中 120,000", updated)
-        self.assertIn("59,880", updated)
-        self.assertIn("29,529", updated)
-        self.assertIn("86", updated)
-        self.assertLess(updated.index("本期生成统计"), updated.index("<div>正文</div>"))
+        self.assertIn("消耗 <strong>371,613</strong> tokens", updated)
+        self.assertNotIn("新增输入", updated)
+        self.assertNotIn("缓存命中", updated)
+        self.assertLess(updated.index('data-daily-brief-usage="1"'), updated.index("<div>正文</div>"))
         self.assertEqual(inject_usage_banner(updated, metrics), updated)
 
 
