@@ -565,7 +565,7 @@ def load_gmail_service(token_path: Path, owner: str) -> Any:
     credentials = Credentials.from_authorized_user_file(str(token_path), SCOPES)
     if credentials.expired and credentials.refresh_token:
         credentials.refresh(Request())
-        from subscriber_store import write_atomic
+        from .subscriber_store import write_atomic
 
         # credentials JSON contains no subscriber state, but the same durable
         # replacement prevents a timer interruption from corrupting the token.

@@ -103,6 +103,14 @@ class _MockBriefServer:
                 if self.path == "/api/brief/internal/pending":
                     self._send_json(200, {"items": parent.pending_items})
                     return
+                if self.path == "/api/brief/internal/oversized":
+                    payload = b'{"data":"' + (b"x" * (web_sync.MAX_RESPONSE_BYTES + 16)) + b'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 if self.path == "/api/brief/internal/subscribers":
                     self._send_json(
                         200,
@@ -558,6 +566,144 @@ class WebSyncTests(unittest.TestCase):
         broken = self.root / "broken.json"
         broken.write_text("{not-json", encoding="utf-8")
         self.assertEqual(smtp_send.load_unsubscribe_urls(broken), {})
+
+    def test_api_request_rejects_oversized_response(self) -> None:
+        with self.assertRaises(web_sync.WebSyncError) as ctx:
+            web_sync._api_request(
+                self.mock_server.base_url,
+                self.token,
+                "GET",
+                "/api/brief/internal/oversized",
+            )
+        self.assertEqual(ctx.exception.code, "response_too_large")
+
+    def test_send_confirmations_quiet_empty_and_batch_cap_and_per_message_ack(self) -> None:
+        env = {
+            "BRIEF_WEB_API_BASE": self.mock_server.base_url,
+            "BRIEF_SYNC_TOKEN": self.token,
+            "EMAIL_ADDRESS": "sender@example.com",
+            "EMAIL_PASSWORD": "app-password-secret",
+            "SMTP_FROM": "sender@example.com",
+            "DAILY_BRIEF_ENV_FILE": str(self.root / "missing.env"),
+        }
+        # 1. --quiet-empty suppresses stdout only when fetched == 0
+        self.mock_server.pending_items = []
+        code, out, err = self._run_cli(["send-confirmations", "--quiet-empty"], env)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
+
+        # 2. Batch cap <= 10
+        self.mock_server.pending_items = [
+            {"id": idx, "email": f"u{idx}@example.com", "verify_code": f"{100000 + idx}"}
+            for idx in range(1, 13)
+        ]
+        sent_batches: list[list[int]] = []
+
+        def fake_send_ok(batch: list[tuple[int, Any]]) -> list[int]:
+            ids = [item_id for item_id, _ in batch]
+            sent_batches.append(ids)
+            return ids
+
+        with mock.patch.object(web_sync, "_send_messages_via_smtp", side_effect=fake_send_ok):
+            code2, out2, err2 = self._run_cli(["send-confirmations", "--quiet-empty"], env)
+        self.assertEqual(code2, 0)
+        self.assertEqual(err2, "")
+        self.assertEqual(out2.strip(), "web_confirmations=ok fetched=10 sent=10 acked=10")
+        self.assertEqual(len(self.mock_server.acked_ids), 10)
+        self.assertEqual(self.mock_server.acked_ids, list(range(1, 11)))
+
+        # 3. Per-message ack: if item #2 raises in SMTP, item #1 is already acked
+        self.mock_server.acked_ids.clear()
+        self.mock_server.pending_items = [
+            {"id": 101, "email": "first@example.com", "verify_code": "111111"},
+            {"id": 102, "email": "second@example.com", "verify_code": "222222"},
+        ]
+
+        def fail_on_second(batch: list[tuple[int, Any]]) -> list[int]:
+            item_id = batch[0][0]
+            if item_id == 102:
+                raise TimeoutError("smtp timed out on second")
+            return [item_id]
+
+        with mock.patch.object(web_sync, "_send_messages_via_smtp", side_effect=fail_on_second):
+            code3, out3, err3 = self._run_cli(["send-confirmations"], env)
+        self.assertEqual(code3, 1)
+        self.assertEqual(err3, "")
+        self.assertEqual(out3.strip(), "web_confirmations=partial fetched=2 sent=1 acked=1 failed=1")
+        self.assertEqual(self.mock_server.acked_ids, [101])
+
+    def test_sync_subscribers_snapshot_preserves_imap_resubscribe_and_second_web_unsub(self) -> None:
+        state_file = self.root / "daily-brief-subscribers.json"
+        unsub_map_file = self.root / "web-unsubscribe-urls.json"
+        snapshot_file = self.root / "web-unsubscribed-snapshot.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner": "owner@example.com",
+                    "fixed_recipients": [],
+                    "subscribers": ["owner@example.com", "resub@example.com"],
+                    "updated_at": "2026-08-01T00:00:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "BRIEF_WEB_API_BASE": self.mock_server.base_url,
+            "BRIEF_SYNC_TOKEN": self.token,
+            "GMAIL_OWNER": "owner@example.com",
+            "DAILY_BRIEF_ENV_FILE": str(self.root / "missing.env"),
+        }
+
+        # Run 1: web unsubscribes resub@example.com -> removed locally & snapshot saved
+        self.mock_server.active_subscribers = []
+        self.mock_server.unsubscribed_emails = ["resub@example.com"]
+        code1, out1, _ = self._run_cli(
+            ["sync-subscribers", "--state", str(state_file), "--unsubscribe-urls-out", str(unsub_map_file)],
+            env,
+        )
+        self.assertEqual(code1, 0)
+        self.assertIn("removed=1", out1)
+        self.assertNotIn("resub@example.com", json.loads(state_file.read_text(encoding="utf-8"))["subscribers"])
+        self.assertEqual(json.loads(snapshot_file.read_text(encoding="utf-8"))["unsubscribed"], ["resub@example.com"])
+
+        # Simulate IMAP re-subscribing resub@example.com locally
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        state_data["subscribers"].append("resub@example.com")
+        state_file.write_text(json.dumps(state_data), encoding="utf-8")
+
+        # Run 2: web STILL lists resub@example.com in unsubscribed -> NOT wiped!
+        code2, out2, _ = self._run_cli(
+            ["sync-subscribers", "--state", str(state_file), "--unsubscribe-urls-out", str(unsub_map_file)],
+            env,
+        )
+        self.assertEqual(code2, 0)
+        self.assertIn("removed=0", out2)
+        self.assertIn("resub@example.com", json.loads(state_file.read_text(encoding="utf-8"))["subscribers"])
+
+        # Run 3: user re-subscribes on web -> snapshot clears resub@example.com
+        self.mock_server.active_subscribers = [
+            {"email": "resub@example.com", "unsubscribe_url": "https://blog.example.com/brief/unsubscribe?token=r2"}
+        ]
+        self.mock_server.unsubscribed_emails = []
+        code3, _, _ = self._run_cli(
+            ["sync-subscribers", "--state", str(state_file), "--unsubscribe-urls-out", str(unsub_map_file)],
+            env,
+        )
+        self.assertEqual(code3, 0)
+        self.assertEqual(json.loads(snapshot_file.read_text(encoding="utf-8"))["unsubscribed"], [])
+
+        # Run 4: user clicks web unsubscribe a 2nd time -> cleanly removed again!
+        self.mock_server.active_subscribers = []
+        self.mock_server.unsubscribed_emails = ["resub@example.com"]
+        code4, out4, _ = self._run_cli(
+            ["sync-subscribers", "--state", str(state_file), "--unsubscribe-urls-out", str(unsub_map_file)],
+            env,
+        )
+        self.assertEqual(code4, 0)
+        self.assertIn("removed=1", out4)
+        self.assertNotIn("resub@example.com", json.loads(state_file.read_text(encoding="utf-8"))["subscribers"])
 
 
 if __name__ == "__main__":

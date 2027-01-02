@@ -33,6 +33,7 @@ OPENAI_COMPAT_RUNNER_MODULE="${BRIEF_OPENAI_COMPAT_RUNNER_MODULE:-daily_brief_ag
 USAGE_BANNER_MODULE="${BRIEF_USAGE_BANNER_MODULE:-daily_brief_agent.usage_banner}"
 WEB_SYNC_MODULE="${BRIEF_WEB_SYNC_MODULE:-daily_brief_agent.web_sync}"
 ENV_FILE="${DAILY_BRIEF_ENV_FILE:-$BASE_DIR/.env}"
+DAILY_BRIEF_RUN_BUDGET_SECONDS="${DAILY_BRIEF_RUN_BUDGET_SECONDS:-4800}"
 TOTAL_START="$(date +%s)"
 
 has_env_key() {
@@ -130,6 +131,17 @@ echo "subscription_preflight_age=$((now_epoch - subscription_marker_epoch))"
 echo "agent_provider=$AGENT_PROVIDER"
 
 mkdir -p "$LOG_DIR" "$WORKSPACE"
+STATE_DIR="$(dirname -- "$STATE_FILE")"
+mkdir -p "$STATE_DIR"
+LOCK_FILE="${DAILY_BRIEF_RUN_LOCK:-$STATE_DIR/daily-brief-run.lock}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "daily_brief_error=already_running" >&2
+    exit 1
+  fi
+fi
+
 timestamp="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
 local_date="$(TZ=Asia/Shanghai date +%F)"
 source_markdown="$WORKSPACE/source-bundle.md"
@@ -141,21 +153,41 @@ last_output="$(mktemp "$WORKSPACE/.last-message-$timestamp.XXXXXX.md")"
 agent_stderr="$(mktemp "$WORKSPACE/.${AGENT_PROVIDER}-stderr-$timestamp.XXXXXX.log")"
 usage_events="$(mktemp "$WORKSPACE/.${AGENT_PROVIDER}-events-$timestamp.XXXXXX.jsonl")"
 usage_metrics="$(mktemp "$WORKSPACE/.${AGENT_PROVIDER}-metrics-$timestamp.XXXXXX.json")"
-trap 'rm -f "$combined_prompt" "$repair_prompt" "$last_output" "$agent_stderr" "$usage_events" "$usage_metrics"' EXIT
+current_attempt=0
+signal_diagnostics_saved=0
 
 save_agent_diagnostics() {
   local attempt="$1"
   local reason="$2"
   local prefix="$LOG_DIR/${AGENT_PROVIDER}-diagnostics-$timestamp-attempt-$attempt-$reason"
-  install -m 600 "$agent_stderr" "${prefix}.stderr"
-  install -m 600 "$usage_events" "${prefix}.jsonl"
+  [[ -r "$agent_stderr" ]] && install -m 600 "$agent_stderr" "${prefix}.stderr"
+  [[ -r "$usage_events" ]] && install -m 600 "$usage_events" "${prefix}.jsonl"
   echo "${AGENT_PROVIDER}_diagnostics_saved=${prefix}.*" >&2
 }
+
+cleanup_temp_files() {
+  rm -f "$combined_prompt" "$repair_prompt" "$last_output" "$agent_stderr" "$usage_events" "$usage_metrics"
+}
+
+on_signal() {
+  local sig_name="$1"
+  local exit_code="$2"
+  if (( signal_diagnostics_saved == 0 )) && [[ -s "$agent_stderr" || -s "$usage_events" ]]; then
+    signal_diagnostics_saved=1
+    save_agent_diagnostics "$current_attempt" "signal-$sig_name" || true
+  fi
+  exit "$exit_code"
+}
+
+trap cleanup_temp_files EXIT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal INT 130' INT
 
 run_model() {
   local prompt_file="$1"
   local attempt="$2"
   local started status elapsed
+  current_attempt="$attempt"
   : > "$last_output"
   : > "$agent_stderr"
   started="$(date +%s)"
@@ -179,6 +211,23 @@ run_model() {
     fi
     if [[ -n "${AGY_SETTINGS_JSON:-}" ]]; then
       agy_args+=(--settings-json "$AGY_SETTINGS_JSON")
+    fi
+    local configured_agy_timeout="${AGY_TIMEOUT_SECONDS:-1800}"
+    if [[ "$configured_agy_timeout" =~ ^[0-9]+$ ]] && (( configured_agy_timeout > 0 )); then
+      local elapsed_total remaining_budget effective_agy_timeout
+      elapsed_total=$(( $(date +%s) - TOTAL_START ))
+      remaining_budget=$(( DAILY_BRIEF_RUN_BUDGET_SECONDS - elapsed_total - 120 ))
+      if (( remaining_budget < 60 )); then
+        remaining_budget=60
+      fi
+      if (( configured_agy_timeout > remaining_budget )); then
+        effective_agy_timeout="$remaining_budget"
+      else
+        effective_agy_timeout="$configured_agy_timeout"
+      fi
+      agy_args+=(--timeout-seconds "$effective_agy_timeout")
+    elif [[ "$configured_agy_timeout" == "0" ]]; then
+      agy_args+=(--timeout-seconds 0)
     fi
     "$PYTHON" -m "$AGY_RUNNER_MODULE" "${agy_args[@]}"
     status=$?
@@ -341,6 +390,18 @@ while true; do
     if [[ "$validation_errors" == *bare_homepage_links_excessive* ]]; then
       printf '特别要求：禁止用媒体或机构首页根链接（如 https://www.reuters.com/）代替报道或报告直链；必须优先直接复用资料包或历史上下文中已提供的具体文章/报告/档案 URL，无法获得具体直链的条目请换选资料包中有直链的条目。\n'
     fi
+    if [[ "$validation_errors" == *google_news_link_present* ]]; then
+      printf '特别要求：正文中严禁保留任何 news.google.com 链接，必须替换为原始媒体或官方机构的直接文章 URL，或换选资料包中有原始直链的条目。\n'
+    fi
+    if [[ "$validation_errors" == *_event_count:0_* ]]; then
+      printf '特别要求：各主要板块标题必须使用 <h2>，全球重大事件、国际战争观察与历史上的今天每条独立条目必须使用 <h3> 标题，确保校验器准确统计条目数。\n'
+    fi
+    if [[ "$validation_errors" == *english_leak_present* ]]; then
+      printf '特别要求：正文、标题与摘要必须全部使用自然中文，禁止残留 reportedly、as of generation time、awaits approval、top leadership、chokepoint 等英文套话。\n'
+    fi
+    if [[ "$validation_errors" == *futures_items_missing* ]]; then
+      printf '特别要求：国际期货与大宗商品板块必须完整列出全部 6 个核心品种代码（ZC=F、ZW=F、ZS=F、GC=F、SI=F、HG=F），缺失行情时保留该品种并写“暂无可靠报价”。\n'
+    fi
     printf '输出仍必须是完整、可发送的中文 HTML 邮件。\n'
     printf '【自动质量修复要求结束】\n'
   } > "$repair_prompt"
@@ -363,8 +424,14 @@ if [[ "${DAILY_BRIEF_DRY_RUN:-0}" == "1" ]]; then
   install -m 600 "$last_output" "$LOG_DIR/dry-run-message-$timestamp.md"
 fi
 stage_start="$(date +%s)"
+set +e
 "$PYTHON" -m "$SMTP_MODULE" "${sender_args[@]}"
+smtp_status=$?
+set -e
 echo "smtp_seconds=$(( $(date +%s) - stage_start ))"
+if (( smtp_status != 0 && smtp_status != 2 )); then
+  exit "$smtp_status"
+fi
 if [[ "${DAILY_BRIEF_DRY_RUN:-0}" != "1" ]]; then
   install -m 600 "$last_output" "$LOG_DIR/last-message-$timestamp.md"
   install -m 600 "$last_output" "$LOG_DIR/sent-message-$timestamp.md"
@@ -377,3 +444,7 @@ if [[ "${DAILY_BRIEF_DRY_RUN:-0}" != "1" ]]; then
   fi
 fi
 echo "total_seconds=$(( $(date +%s) - TOTAL_START ))"
+if (( smtp_status == 2 )); then
+  echo "daily_brief_warning=smtp_partial_failure" >&2
+  exit 2
+fi

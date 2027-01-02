@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import tempfile
 import unittest
@@ -139,6 +140,36 @@ class EditorialContextTests(unittest.TestCase):
         )
         self.assertIn("1879年：爱迪生公开展示白炽灯", rendered)
         self.assertIn("https://americanhistory.si.edu/example", rendered)
+
+    def test_fetch_history_handles_http_exception_and_lookup_error(self):
+        with mock.patch.object(
+            context,
+            "fetch_json",
+            side_effect=[http.client.IncompleteRead(b"partial"), LookupError("bad-charset")],
+        ):
+            events, errors = context.fetch_history_candidates(
+                datetime(2026, 8, 4, tzinfo=ZoneInfo("Asia/Shanghai"))
+            )
+        self.assertEqual(events, [])
+        self.assertEqual(errors, ["zh:IncompleteRead", "en:LookupError"])
+
+    def test_fetch_json_falls_back_to_utf8_on_unknown_charset(self):
+        class FakeResponse:
+            def __init__(self) -> None:
+                self.headers = mock.Mock()
+                self.headers.get_content_charset.return_value = "x-unknown-encoding"
+
+            def read(self, _limit: int = -1) -> bytes:
+                return json.dumps({"events": []}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+            self.assertEqual(context.fetch_json("https://example.com/history"), {"events": []})
 
 
 if __name__ == "__main__":

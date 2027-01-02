@@ -2,6 +2,7 @@
 Description=Refresh Gmail briefing subscriptions
 Wants=network-online.target
 After=network-online.target
+OnFailure=daily-brief-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -12,6 +13,8 @@ Environment=TZ=Asia/Shanghai
 EnvironmentFile=-/opt/daily-brief-agent/.env
 UMask=0077
 TimeoutStartSec=15min
+MemoryMax=256M
+TasksMax=64
 ExecStart=/opt/daily-brief-agent/scripts/run-subscription-preflight.sh
 
 [Install]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
@@ -29,7 +30,9 @@ from .earnings_calendar import collect_earnings as _collect_earnings
 
 
 USER_AGENT = "Mozilla/5.0 (compatible; DailyBriefSourceCollector/1.0; +local-automation)"
-FETCH_TIMEOUT = 22
+FETCH_TIMEOUT = 15
+COLLECT_DEADLINE_SECONDS = 480
+HOST_CIRCUIT_BREAKER_THRESHOLD = 3
 SHANGHAI = timezone(timedelta(hours=8))
 
 def _google_news_search(query: str, *, days: int = 3) -> str:
@@ -415,11 +418,15 @@ def _is_discovery_only_url(value: str) -> bool:
     return _is_buzzing_url(value) or hostname in DISCOVERY_ONLY_HOSTS
 
 
+def _url_host(url: str) -> str:
+    return (urllib.parse.urlsplit(url.strip()).hostname or "").casefold().rstrip(".")
+
+
 def fetch_text(
     url: str,
     *,
     timeout: int = FETCH_TIMEOUT,
-    retries: int = 2,
+    retries: int = 1,
     encoding: str | None = None,
 ) -> str:
     last_error: Exception | None = None
@@ -434,8 +441,18 @@ def fetch_text(
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read(4_000_000)
                 charset = encoding or response.headers.get_content_charset() or "utf-8"
-                return raw.decode(charset, errors="replace")
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+                try:
+                    return raw.decode(charset, errors="replace")
+                except LookupError:
+                    return raw.decode("utf-8", errors="replace")
+        except (
+            urllib.error.URLError,
+            urllib.error.HTTPError,
+            http.client.HTTPException,
+            LookupError,
+            TimeoutError,
+            OSError,
+        ) as exc:
             last_error = exc
             if attempt < retries:
                 time.sleep(1.2 * (attempt + 1))
@@ -571,13 +588,49 @@ def collect_feed_group(
     limit: int = 80,
     source_type: str = "publisher",
     prefer_external_link: bool = False,
+    deadline: float | None = None,
+    host_failures: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     groups: list[list[dict[str, Any]]] = []
     source_status: list[dict[str, Any]] = []
+    deadline_hit = False
     for name, url in feeds:
+        if deadline is not None and time.monotonic() >= deadline:
+            source_status.append({"source": name, "ok": False, "items": 0, "url": url})
+            if not deadline_hit:
+                errors.append({"section": section, "source": name, "error": "deadline_exceeded"})
+                deadline_hit = True
+            continue
+        host = _url_host(url)
+        if (
+            host_failures is not None
+            and host
+            and host_failures.get(host, 0) >= HOST_CIRCUIT_BREAKER_THRESHOLD
+        ):
+            source_status.append({"source": name, "ok": False, "items": 0, "url": url})
+            errors.append({"section": section, "source": name, "error": f"circuit_open:{host}"})
+            continue
+        try:
+            if deadline is not None:
+                remaining = max(1, int(deadline - time.monotonic()))
+                raw_text = (
+                    fetch_text(url, timeout=remaining)
+                    if remaining < FETCH_TIMEOUT
+                    else fetch_text(url)
+                )
+            else:
+                raw_text = fetch_text(url)
+            if host_failures is not None and host:
+                host_failures[host] = 0
+        except FetchError as exc:
+            if host_failures is not None and host:
+                host_failures[host] = host_failures.get(host, 0) + 1
+            source_status.append({"source": name, "ok": False, "items": 0, "url": url})
+            errors.append({"section": section, "source": name, "error": str(exc)[:120]})
+            continue
         try:
             parsed = parse_feed(
-                fetch_text(url),
+                raw_text,
                 name,
                 url,
                 now,
@@ -588,25 +641,38 @@ def collect_feed_group(
             parsed.sort(key=lambda row: row.get("published_at") or "", reverse=True)
             groups.append(parsed)
             source_status.append({"source": name, "ok": True, "items": len(parsed), "url": url})
-        except (FetchError, ValueError) as exc:
+        except ValueError as exc:
             source_status.append({"source": name, "ok": False, "items": 0, "url": url})
             errors.append({"section": section, "source": name, "error": str(exc)[:120]})
     return {"sources": source_status, "items": interleave_news(groups, limit)}
 
 
-def collect_news(now: datetime, errors: list[dict[str, str]]) -> dict[str, Any]:
+def collect_news(
+    now: datetime,
+    errors: list[dict[str, str]],
+    *,
+    deadline: float | None = None,
+    host_failures: dict[str, int] | None = None,
+) -> dict[str, Any]:
     lane_groups: list[list[dict[str, Any]]] = []
     sources: list[dict[str, Any]] = []
     lanes: list[dict[str, Any]] = []
     for category, config in NEWS_LANES.items():
+        group_kwargs: dict[str, Any] = {
+            "section": f"news:{category}",
+            "max_age_hours": config["max_age_hours"],
+            "per_source": 8,
+            "limit": 18,
+        }
+        if deadline is not None:
+            group_kwargs["deadline"] = deadline
+        if host_failures is not None:
+            group_kwargs["host_failures"] = host_failures
         collection = collect_feed_group(
             config["feeds"],
             now,
             errors,
-            section=f"news:{category}",
-            max_age_hours=config["max_age_hours"],
-            per_source=8,
-            limit=18,
+            **group_kwargs,
         )
         for source in collection["sources"]:
             source["category"] = category
@@ -649,6 +715,8 @@ def collect_buzzing(
     errors: list[dict[str, str]],
     *,
     regular_items: list[dict[str, Any]],
+    deadline: float | None = None,
+    host_failures: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     if not buzzing_enabled():
         return {
@@ -663,16 +731,23 @@ def collect_buzzing(
     sources: list[dict[str, Any]] = []
     for source_name, feed_url, category in BUZZING_FEEDS:
         try:
+            group_kwargs: dict[str, Any] = {
+                "section": "buzzing",
+                "max_age_hours": BUZZING_MAX_AGE_HOURS,
+                "per_source": BUZZING_PER_SOURCE,
+                "limit": BUZZING_PER_SOURCE,
+                "source_type": "aggregator",
+                "prefer_external_link": True,
+            }
+            if deadline is not None:
+                group_kwargs["deadline"] = deadline
+            if host_failures is not None:
+                group_kwargs["host_failures"] = host_failures
             collection = collect_feed_group(
                 [(source_name, feed_url)],
                 now,
                 errors,
-                section="buzzing",
-                max_age_hours=BUZZING_MAX_AGE_HOURS,
-                per_source=BUZZING_PER_SOURCE,
-                limit=BUZZING_PER_SOURCE,
-                source_type="aggregator",
-                prefer_external_link=True,
+                **group_kwargs,
             )
         except (FetchError, ValueError) as exc:
             sources.append({"source": source_name, "ok": False, "items": 0, "url": feed_url, "category": category})
@@ -859,7 +934,11 @@ def parse_tencent_quotes(
     return result
 
 
-def collect_markets(errors: list[dict[str, str]]) -> dict[str, Any]:
+def collect_markets(
+    errors: list[dict[str, str]],
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     definitions = [*MARKET_SYMBOLS, *FUTURES_SYMBOLS]
     metadata_by_key = {item["key"]: item for item in definitions}
     by_key: dict[str, dict[str, Any]] = {}
@@ -878,7 +957,7 @@ def collect_markets(errors: list[dict[str, str]]) -> dict[str, Any]:
             }
         )
     )
-    if cnbc_symbols:
+    if cnbc_symbols and (deadline is None or time.monotonic() < deadline):
         try:
             symbol_to_key = {item["cnbc"]: item["key"] for item in definitions if item.get("cnbc")}
             by_key.update(parse_cnbc_quotes(fetch_json(cnbc_url), symbol_to_key))
@@ -896,6 +975,9 @@ def collect_markets(errors: list[dict[str, str]]) -> dict[str, Any]:
             errors.append({"section": "markets", "source": "CNBC", "error": str(exc)[:120]})
 
     for item in definitions:
+        if deadline is not None and time.monotonic() >= deadline:
+            errors.append({"section": "markets", "source": item["key"], "error": "deadline_exceeded"})
+            break
         key = item["key"]
         if key in by_key:
             continue
@@ -932,36 +1014,37 @@ def collect_markets(errors: list[dict[str, str]]) -> dict[str, Any]:
         "sz399001": "Shenzhen Component",
     }
     tencent_url = "https://qt.gtimg.cn/q=" + ",".join(tencent_symbols)
-    try:
-        tencent_rows = parse_tencent_quotes(
-            fetch_text(tencent_url, encoding="gb18030"),
-            tencent_symbols,
-        )
-        for key, row in tencent_rows.items():
-            row["source_url"] = tencent_url
-            row.update(
-                {
-                    "display_name": metadata_by_key[key].get("display_name") or row.get("name") or key,
-                    "group": metadata_by_key[key].get("group"),
-                    "unit": metadata_by_key[key].get("unit"),
-                    "kind": metadata_by_key[key].get("kind", "index"),
-                }
+    if deadline is None or time.monotonic() < deadline:
+        try:
+            tencent_rows = parse_tencent_quotes(
+                fetch_text(tencent_url, encoding="gb18030"),
+                tencent_symbols,
             )
-            by_key[key] = row
-        if tencent_rows:
-            recovered = set(tencent_rows)
-            errors[:] = [
-                error
-                for error in errors
-                if not (
-                    error.get("section") == "markets"
-                    and error.get("source", "").startswith("Yahoo:")
-                    and error["source"].split(":", 1)[1] in recovered
+            for key, row in tencent_rows.items():
+                row["source_url"] = tencent_url
+                row.update(
+                    {
+                        "display_name": metadata_by_key[key].get("display_name") or row.get("name") or key,
+                        "group": metadata_by_key[key].get("group"),
+                        "unit": metadata_by_key[key].get("unit"),
+                        "kind": metadata_by_key[key].get("kind", "index"),
+                    }
                 )
-            ]
-    except (FetchError, ValueError) as exc:
-        if any(key not in by_key for key in tencent_symbols.values()):
-            errors.append({"section": "markets", "source": "Tencent:A-shares", "error": str(exc)[:120]})
+                by_key[key] = row
+            if tencent_rows:
+                recovered = set(tencent_rows)
+                errors[:] = [
+                    error
+                    for error in errors
+                    if not (
+                        error.get("section") == "markets"
+                        and error.get("source", "").startswith("Yahoo:")
+                        and error["source"].split(":", 1)[1] in recovered
+                    )
+                ]
+        except (FetchError, ValueError) as exc:
+            if any(key not in by_key for key in tencent_symbols.values()):
+                errors.append({"section": "markets", "source": "Tencent:A-shares", "error": str(exc)[:120]})
     ordered = [by_key[item["key"]] for item in definitions if item["key"] in by_key]
     missing = [item["key"] for item in definitions if item["key"] not in by_key]
     core_items = sum(1 for item in MARKET_SYMBOLS if item["key"] in by_key)
@@ -987,12 +1070,30 @@ def collect_earnings_calendar(now: datetime, errors: list[dict[str, str]]) -> di
     )
 
 
-def collect_all(now: datetime | None = None) -> dict[str, Any]:
+def collect_all(
+    now: datetime | None = None,
+    *,
+    deadline_seconds: float | None = COLLECT_DEADLINE_SECONDS,
+) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
-    local_date = now.astimezone(SHANGHAI).date().isoformat()
+    local_date_obj = now.astimezone(SHANGHAI).date()
+    local_date = local_date_obj.isoformat()
+    is_weekend = local_date_obj.weekday() >= 5
+    deadline = (
+        time.monotonic() + deadline_seconds
+        if deadline_seconds is not None and deadline_seconds > 0
+        else None
+    )
+    host_failures: dict[str, int] = {}
     errors: list[dict[str, str]] = []
-    news = collect_news(now, errors)
-    buzzing = collect_buzzing(now, errors, regular_items=news["items"])
+    news = collect_news(now, errors, deadline=deadline, host_failures=host_failures)
+    buzzing = collect_buzzing(
+        now,
+        errors,
+        regular_items=news["items"],
+        deadline=deadline,
+        host_failures=host_failures,
+    )
     fact_checks = collect_feed_group(
         FACT_CHECK_FEEDS,
         now,
@@ -1001,6 +1102,8 @@ def collect_all(now: datetime | None = None) -> dict[str, Any]:
         max_age_hours=24 * 7,
         per_source=10,
         limit=30,
+        deadline=deadline,
+        host_failures=host_failures,
     )
     think_tanks = collect_feed_group(
         THINK_TANK_FEEDS,
@@ -1010,6 +1113,8 @@ def collect_all(now: datetime | None = None) -> dict[str, Any]:
         max_age_hours=24 * 7,
         per_source=10,
         limit=60,
+        deadline=deadline,
+        host_failures=host_failures,
     )
     war = collect_feed_group(
         WAR_FEEDS,
@@ -1019,12 +1124,46 @@ def collect_all(now: datetime | None = None) -> dict[str, Any]:
         max_age_hours=24 * 14,
         per_source=16,
         limit=40,
+        deadline=deadline,
+        host_failures=host_failures,
     )
-    markets = collect_markets(errors)
-    earnings = collect_earnings_calendar(now, errors)
+    markets = collect_markets(errors, deadline=deadline)
+    if is_weekend:
+        earnings: dict[str, Any] = {"items": [], "requested": 0, "available": 0}
+    elif deadline is not None and time.monotonic() >= deadline:
+        errors.append({"section": "earnings", "source": "earnings_calendar", "error": "deadline_exceeded"})
+        earnings = {"items": [], "requested": len(STOCK_WATCHLIST), "available": 0}
+    else:
+        try:
+            earnings = collect_earnings_calendar(now, errors)
+        except (
+            FetchError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+            http.client.HTTPException,
+            LookupError,
+        ) as exc:
+            errors.append(
+                {
+                    "section": "earnings",
+                    "source": "earnings_calendar",
+                    "error": f"collector_failed:{type(exc).__name__}",
+                }
+            )
+            earnings = {"items": [], "requested": len(STOCK_WATCHLIST), "available": 0}
     successful_news_sources = sum(1 for source in news["sources"] if source["ok"] and source["items"])
     successful_news_lanes = sum(
         1 for lane in news["lanes"] if lane["sources_ok"] and lane["items"]
+    )
+    core_req = markets.get("core_requested", markets.get("requested", 0))
+    core_ok = markets.get("core_items", len(markets["items"]))
+    market_critical = (
+        (not is_weekend)
+        and core_req > 0
+        and core_ok < min(20, max(1, core_req - 3))
     )
     health = {
         "news_sources_ok": successful_news_sources,
@@ -1048,8 +1187,7 @@ def collect_all(now: datetime | None = None) -> dict[str, Any]:
             successful_news_sources < 8
             or successful_news_lanes < 7
             or len(news["items"]) < 40
-            or markets.get("core_items", len(markets["items"]))
-            < min(20, markets.get("core_requested", markets["requested"]))
+            or market_critical
         ),
     }
     return {
@@ -1197,9 +1335,14 @@ def render_markdown(bundle: dict[str, Any]) -> str:
             change = "—"
             change_pct = "—"
             status = "unavailable / —"
+        ticker = definition.get("yahoo")
+        futures_label = (
+            f"{_md(definition.get('display_name'))}（{_md(definition.get('key'))} / {_md(ticker)}）"
+            if ticker
+            else f"{_md(definition.get('display_name'))} ({_md(definition.get('key'))})"
+        )
         lines.append(
-            f"| {_md(definition.get('group'))} | {_md(definition.get('display_name'))} "
-            f"({_md(definition.get('key'))}) | {price} | {change} | {change_pct} | "
+            f"| {_md(definition.get('group'))} | {futures_label} | {price} | {change} | {change_pct} | "
             f"{_md(definition.get('unit'))} | {status} | {source} |"
         )
     lines.extend(

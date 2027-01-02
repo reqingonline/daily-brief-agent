@@ -189,6 +189,73 @@ class ValidateBriefTests(unittest.TestCase):
         errors = validator.validate(mail, date(2026, 8, 4))
         self.assertIn("bare_homepage_links_excessive:3", errors)
 
+    def test_earnings_section_does_not_cross_h2_boundaries(self):
+        prose_link = (
+            '<p>讨论股票与指数走势时引用了'
+            '<a href="https://finance.yahoo.com/quote/SPY">官方公告</a></p>'
+        )
+        mail = build_mail().replace("<h2>四、国际关系观察</h2>", f"<h2>四、国际关系观察</h2>{prose_link}")
+        self.assertEqual(validator.validate(mail, date(2026, 8, 4)), [])
+
+    def test_jpm_and_alibaba_official_domains_and_search_query_detection(self):
+        jpm_link = '今日财报：2026-08-04｜<a href="https://www.jpmorganchase.com/ir/news/2026/q2">官方公告</a>'
+        baba_link = '今日财报：2026-08-04｜<a href="https://www.alibabagroup.com/en-US/document-2026">官方公告</a>'
+        self.assertEqual(
+            validator.validate(build_mail(stock_extra_link=jpm_link + baba_link), date(2026, 8, 4)),
+            [],
+        )
+        search_link = '今日财报：2026-08-04｜<a href="https://www.apple.com/search?q=earnings">官方公告</a>'
+        errors = validator.validate(build_mail(stock_extra_link=search_link), date(2026, 8, 4))
+        self.assertIn("earnings_search_page_present", errors)
+
+    def test_war_section_skips_diversity_and_concentration_but_checks_duplicate_titles(self):
+        war_items = "".join(
+            f'<h3>{i}. 战线变化 {i}<a href="https://understandingwar.org/report/{i}">ISW</a></h3>'
+            for i in range(1, 6)
+        )
+        mail = build_mail().replace("<h2>六、国际战争观察</h2>", f"<h2>六、国际战争观察</h2>{war_items}")
+        self.assertEqual(validator.validate(mail, date(2026, 8, 4)), [])
+
+        dup_war = (
+            '<h3>同一战线动态</h3><p><a href="https://understandingwar.org/report/1">ISW</a></p>'
+            '<h3>同一战线动态</h3><p><a href="https://www.twz.com/news/2">TWZ</a></p>'
+        )
+        dup_mail = build_mail().replace("<h2>六、国际战争观察</h2>", f"<h2>六、国际战争观察</h2>{dup_war}")
+        self.assertIn("duplicate_item_title:国际战争观察", validator.validate(dup_mail, date(2026, 8, 4)))
+
+    def test_history_count_prefers_headings_and_supports_variants(self):
+        h3_with_sub_bullets = (
+            "<h2>九、历史上的今天</h2>"
+            + "".join(
+                f"<h3>{1900 + i}年：历史事件 {i}</h3><ul><li>背景</li><li>意义</li></ul>"
+                for i in range(4)
+            )
+        )
+        mail_bullets = build_mail(history=False).replace(
+            "<h2>数据与方法说明</h2>", f"{h3_with_sub_bullets}<h2>数据与方法说明</h2>"
+        )
+        self.assertEqual(validator.validate(mail_bullets, date(2026, 8, 4)), [])
+
+        h4_history = (
+            "<h2>九、历史上的今天</h2>"
+            + "".join(f"<h4>{1900 + i}年：历史事件 {i}</h4><p>说明</p>" for i in range(4))
+        )
+        mail_h4 = build_mail(history=False).replace(
+            "<h2>数据与方法说明</h2>", f"{h4_history}<h2>数据与方法说明</h2>"
+        )
+        self.assertEqual(validator.validate(mail_h4, date(2026, 8, 4)), [])
+
+        strong_variants = (
+            "<h2>九、历史上的今天</h2>"
+            "<p><strong>79年1月2日</strong>：早期历史事件，自<strong>1959年</strong>以来影响深远。</p>"
+            "<p><strong>1818年1月2日：</strong>机构成立。</p>"
+            "<p><strong>1959年</strong>：月球1号发射。</p>"
+        )
+        mail_strong = build_mail(history=False).replace(
+            "<h2>数据与方法说明</h2>", f"{strong_variants}<h2>数据与方法说明</h2>"
+        )
+        self.assertEqual(validator.validate(mail_strong, date(2026, 8, 4)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

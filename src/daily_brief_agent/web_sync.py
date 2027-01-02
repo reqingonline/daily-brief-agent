@@ -51,6 +51,9 @@ from .subscriber_store import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_FILE = PROJECT_ROOT / "state" / "daily-brief-subscribers.json"
 DEFAULT_TIMEOUT_SECONDS = 30
+MAX_RESPONSE_BYTES = 2_000_000
+MAX_CONFIRMATION_BATCH = 10
+CONFIRMATION_SMTP_TIMEOUT = 20
 LATE_EDITION_START_HOUR = 17
 USER_AGENT = "daily-brief-agent-web-sync/1.0"
 
@@ -169,7 +172,7 @@ def _api_request(
     try:
         with urlopen(request, timeout=timeout) as response:
             status = getattr(response, "status", None) or response.getcode()
-            raw = response.read()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
         raise WebSyncError(f"http_error:{exc.code}") from None
     except URLError:
@@ -181,6 +184,8 @@ def _api_request(
 
     if status != 200:
         raise WebSyncError(f"unexpected_status:{status}")
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise WebSyncError("response_too_large")
 
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -521,8 +526,13 @@ def build_confirmation_email(
     return message
 
 
-def _send_messages_via_smtp(messages: Sequence[tuple[int, EmailMessage]]) -> list[int]:
-    """复用现有 SMTP 配置批量发送确认邮件，返回发送成功的记录 ID 列表。"""
+def _send_messages_via_smtp(
+    messages: Sequence[tuple[int, EmailMessage]],
+    *,
+    smtp_timeout: int = CONFIRMATION_SMTP_TIMEOUT,
+    on_sent: Callable[[int], None] | None = None,
+) -> list[int]:
+    """复用现有 SMTP 配置逐封发送确认邮件，支持每封成功即刻回调 ack。"""
 
     if not messages:
         return []
@@ -531,9 +541,9 @@ def _send_messages_via_smtp(messages: Sequence[tuple[int, EmailMessage]]) -> lis
     succeeded: list[int] = []
 
     if port == 465:
-        client: smtplib.SMTP = smtplib.SMTP_SSL(host, port, context=context, timeout=60)
+        client: smtplib.SMTP = smtplib.SMTP_SSL(host, port, context=context, timeout=smtp_timeout)
     else:
-        client = smtplib.SMTP(host, port, timeout=60)
+        client = smtplib.SMTP(host, port, timeout=smtp_timeout)
     with client:
         if port != 465:
             client.ehlo()
@@ -543,10 +553,15 @@ def _send_messages_via_smtp(messages: Sequence[tuple[int, EmailMessage]]) -> lis
         for item_id, message in messages:
             try:
                 client.send_message(message)
-                succeeded.append(item_id)
             except Exception:
                 continue
+            succeeded.append(item_id)
+            if on_sent is not None:
+                on_sent(item_id)
     return succeeded
+
+
+_DEFAULT_SEND_MESSAGES_VIA_SMTP = _send_messages_via_smtp
 
 
 def fetch_pending(
@@ -603,10 +618,13 @@ def send_confirmations(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     send_batch_fn: Callable[[Sequence[tuple[int, EmailMessage]]], list[int]] | None = None,
     sender_override: str | None = None,
+    max_batch: int = MAX_CONFIRMATION_BATCH,
 ) -> dict[str, int]:
-    """拉取待确认订阅、发送确认信并向网站回执。"""
+    """拉取待确认订阅、逐封发送确认信并即刻向网站回执（避免部分超时导致 30s 重复发送）。"""
 
-    items = fetch_pending(base_url, token, timeout=timeout)
+    all_items = fetch_pending(base_url, token, timeout=timeout)
+    batch_limit = max(1, int(max_batch))
+    items = all_items[:batch_limit]
     fetched = len(items)
     if fetched == 0:
         return {"fetched": 0, "sent": 0, "acked": 0, "failed": 0}
@@ -655,14 +673,41 @@ def send_confirmations(
             continue
         prepared.append((item_id, email_msg))
 
-    sender_fn = send_batch_fn or _send_messages_via_smtp
-    try:
-        sent_ids = sender_fn(prepared)
-    except Exception as exc:
-        raise WebSyncError("smtp_send_failed") from exc
+    sent_ids: list[int] = []
+    acked = 0
+    ack_errors = 0
 
-    acked = ack_pending(base_url, token, sent_ids, timeout=timeout) if sent_ids else 0
-    failed = (len(prepared) - len(sent_ids)) + invalid_count
+    def _ack_one(item_id: int) -> None:
+        nonlocal acked, ack_errors
+        try:
+            acked += ack_pending(base_url, token, [item_id], timeout=timeout)
+        except WebSyncError:
+            ack_errors += 1
+
+    if send_batch_fn is None and _send_messages_via_smtp is _DEFAULT_SEND_MESSAGES_VIA_SMTP:
+        try:
+            sent_ids = _send_messages_via_smtp(
+                prepared,
+                smtp_timeout=CONFIRMATION_SMTP_TIMEOUT,
+                on_sent=_ack_one,
+            )
+        except Exception as exc:
+            if not sent_ids:
+                raise WebSyncError("smtp_send_failed") from exc
+    else:
+        sender_fn = send_batch_fn or _send_messages_via_smtp
+        for item_id, email_msg in prepared:
+            try:
+                batch_sent = sender_fn([(item_id, email_msg)])
+            except Exception as exc:
+                if not sent_ids:
+                    raise WebSyncError("smtp_send_failed") from exc
+                break
+            for sid in batch_sent:
+                sent_ids.append(sid)
+                _ack_one(sid)
+
+    failed = (len(prepared) - len(sent_ids)) + invalid_count + ack_errors
     return {
         "fetched": fetched,
         "sent": len(sent_ids),
@@ -775,12 +820,39 @@ def _read_unsubscribe_url_map(path: Path | None) -> dict[str, str]:
     return result
 
 
+def _read_unsubscribed_snapshot(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if isinstance(data, dict):
+        items = data.get("unsubscribed")
+    elif isinstance(data, list):
+        items = data
+    else:
+        return set()
+    if not isinstance(items, list):
+        return set()
+    result: set[str] = set()
+    for raw_email in items:
+        if not isinstance(raw_email, str):
+            continue
+        try:
+            result.add(normalize_sender(raw_email))
+        except ValueError:
+            continue
+    return result
+
+
 def sync_subscribers(
     base_url: str,
     token: str,
     state_path: str | Path,
     *,
     unsubscribe_urls_out: str | Path | None = None,
+    unsubscribed_snapshot_path: str | Path | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     expected_owner: str | None = None,
 ) -> dict[str, int]:
@@ -805,6 +877,13 @@ def sync_subscribers(
     local_subscribers = {normalize_sender(addr) for addr in current["subscribers"]}
     unsub_map_path = Path(unsubscribe_urls_out) if unsubscribe_urls_out is not None else None
     previous_web_map = _read_unsubscribe_url_map(unsub_map_path)
+    snapshot_path = (
+        Path(unsubscribed_snapshot_path)
+        if unsubscribed_snapshot_path is not None
+        else (unsub_map_path.parent if unsub_map_path is not None else path.parent)
+        / "web-unsubscribed-snapshot.json"
+    )
+    previous_known_unsubscribed = _read_unsubscribed_snapshot(snapshot_path)
 
     active_map, web_unsubscribed = fetch_subscribers(base_url, token, timeout=timeout)
     web_active_emails = set(active_map.keys())
@@ -828,7 +907,9 @@ def sync_subscribers(
                 active_map.pop(addr, None)
                 web_unsubscribed.add(addr)
 
-    merged = (local_subscribers | web_active_emails) - web_unsubscribed
+    # 仅移除“新增的”网站退订，避免曾从网站退订但后续通过 IMAP 重新订阅的读者被重复误删。
+    newly_unsubscribed = web_unsubscribed - previous_known_unsubscribed
+    merged = (local_subscribers | web_active_emails) - newly_unsubscribed
     added = len(merged - local_subscribers)
     removed = len(local_subscribers - merged)
 
@@ -853,6 +934,14 @@ def sync_subscribers(
         except StateError as exc:
             raise WebSyncError("unsubscribe_map_write_failed") from exc
 
+    try:
+        write_atomic(
+            snapshot_path,
+            {"version": 1, "unsubscribed": sorted(web_unsubscribed)},
+        )
+    except StateError as exc:
+        raise WebSyncError("unsubscribed_snapshot_write_failed") from exc
+
     return {
         "added": added,
         "removed": removed,
@@ -865,9 +954,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="每日简报网站归档与订阅同步桥接工具")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser(
+    confirm_parser = subparsers.add_parser(
         "send-confirmations",
         help="轮询待确认订阅队列并发送中文 Double Opt-In 确认邮件",
+    )
+    confirm_parser.add_argument(
+        "--quiet-empty",
+        action="store_true",
+        help="待发队列为空时不向标准输出打印常规汇总行（供高频 systemd 定时器使用）",
     )
 
     sync_parser = subparsers.add_parser(
@@ -919,6 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"failed={stats['failed']}"
                 )
                 return 1
+            if stats["fetched"] == 0 and getattr(args, "quiet_empty", False):
+                return 0
             print(
                 "web_confirmations=ok "
                 f"fetched={stats['fetched']} "

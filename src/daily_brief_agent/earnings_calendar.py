@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
+import http.client
 import re
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
@@ -285,7 +286,15 @@ def collect_earnings(
                 item,
                 local_date=local_date,
             )
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+            http.client.HTTPException,
+            LookupError,
+        ) as exc:
             errors.append({"section": "earnings", "source": key, "error": f"provider_failed:{type(exc).__name__}"})
             records.append(
                 _unavailable(
@@ -327,7 +336,15 @@ def collect_earnings(
                         local_date=local_date,
                         link_checker=link_checker,
                     )
-                except (OSError, ValueError, TypeError, KeyError) as exc:
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    RuntimeError,
+                    http.client.HTTPException,
+                    LookupError,
+                ) as exc:
                     errors.append({"section": "earnings_official", "source": key, "error": f"sec_failed:{type(exc).__name__}"})
                     sec_release = None
                 if sec_release:

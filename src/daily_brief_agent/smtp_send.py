@@ -12,12 +12,13 @@ import ssl
 import sys
 from datetime import datetime
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from .subscriber_store import StateError, normalize_sender
+from .subscriber_store import CHINA_TZ, StateError, normalize_sender
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -203,10 +204,14 @@ def build_message(
     *,
     unsubscribe_url: str | None = None,
 ) -> EmailMessage:
+    normalized_sender = normalize_sender(sender)
+    sender_domain = normalized_sender.rsplit("@", 1)[-1] if "@" in normalized_sender else None
     message = EmailMessage()
-    message["From"] = normalize_sender(sender)
+    message["From"] = normalized_sender
     message["To"] = normalize_sender(recipient)
     message["Subject"] = subject
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid(domain=sender_domain)
     safe_unsub = unsubscribe_url.strip() if _is_safe_http_url(unsubscribe_url) else ""
     if safe_unsub:
         message["List-Unsubscribe"] = f"<{safe_unsub}>"
@@ -267,6 +272,44 @@ def _smtp_config() -> tuple[str, int, str, str, str]:
     return host, port, username, password, normalize_sender(sender)
 
 
+def _open_smtp_client(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    context: ssl.SSLContext,
+) -> smtplib.SMTP:
+    if port == 465:
+        client: smtplib.SMTP = smtplib.SMTP_SSL(host, port, context=context, timeout=60)
+    else:
+        client = smtplib.SMTP(host, port, timeout=60)
+    try:
+        if port != 465:
+            client.ehlo()
+            client.starttls(context=context)
+            client.ehlo()
+        client.login(username, password)
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            pass
+        raise
+    return client
+
+
+def _close_smtp_client(client: smtplib.SMTP | None) -> None:
+    if client is None:
+        return
+    try:
+        client.quit()
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def send_all(
     recipients: list[str],
     content: str,
@@ -279,25 +322,31 @@ def send_all(
     success = 0
     failed = 0
 
-    if port == 465:
-        client: smtplib.SMTP = smtplib.SMTP_SSL(host, port, context=context, timeout=60)
-    else:
-        client = smtplib.SMTP(host, port, timeout=60)
-    with client:
-        if port != 465:
-            client.ehlo()
-            client.starttls(context=context)
-            client.ehlo()
-        client.login(username, password)
+    client: smtplib.SMTP | None = _open_smtp_client(host, port, username, password, context)
+    try:
         for recipient in recipients:
+            unsub_url = unsubscribe_urls.get(recipient) if unsubscribe_urls else None
+            msg = build_message(sender, recipient, content, subject, unsubscribe_url=unsub_url)
             try:
-                unsub_url = unsubscribe_urls.get(recipient) if unsubscribe_urls else None
-                client.send_message(
-                    build_message(sender, recipient, content, subject, unsubscribe_url=unsub_url)
-                )
+                if client is None:
+                    client = _open_smtp_client(host, port, username, password, context)
+                client.send_message(msg)
                 success += 1
+            except smtplib.SMTPServerDisconnected:
+                _close_smtp_client(client)
+                client = None
+                try:
+                    client = _open_smtp_client(host, port, username, password, context)
+                    client.send_message(msg)
+                    success += 1
+                except Exception:
+                    _close_smtp_client(client)
+                    client = None
+                    failed += 1
             except Exception:
                 failed += 1
+    finally:
+        _close_smtp_client(client)
     return success, failed
 
 
@@ -331,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         "DAILY_BRIEF_SUBJECT",
         (
             "\u6bcf\u65e5\u5927\u4e8b\u4e0e\u5e02\u573a\u7b80\u62a5 - "
-            f"{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')} "
+            f"{datetime.now(CHINA_TZ).strftime('%Y-%m-%d %H:%M')} "
             "\u4e2d\u56fd\u65f6\u95f4"
         ),
     )
@@ -354,7 +403,9 @@ def main(argv: list[str] | None = None) -> int:
         print("smtp_send_error=transport_failed", file=sys.stderr)
         return 1
     print(f"send_success={success} send_failed={failed}")
-    return 1 if failed else 0
+    if failed == 0:
+        return 0
+    return 2 if success > 0 else 1
 
 
 if __name__ == "__main__":

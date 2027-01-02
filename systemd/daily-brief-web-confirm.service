@@ -12,8 +12,10 @@ Environment=TZ=Asia/Shanghai
 Environment=PYTHONPATH=/opt/daily-brief-agent/src
 EnvironmentFile=-/opt/daily-brief-agent/.env
 UMask=0077
-TimeoutStartSec=3min
-ExecStart=/opt/daily-brief-agent/.venv/bin/python -m daily_brief_agent.web_sync send-confirmations
+TimeoutStartSec=90s
+MemoryMax=256M
+TasksMax=64
+ExecStart=/opt/daily-brief-agent/.venv/bin/python -m daily_brief_agent.web_sync send-confirmations --quiet-empty
 
 [Install]
 WantedBy=multi-user.target
