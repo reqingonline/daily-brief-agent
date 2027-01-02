@@ -26,6 +26,7 @@ _ENGLISH_LEAK_PATTERNS = (
 )
 _FUTURES_MARKET_KEYS = ("ZC=F", "ZW=F", "ZS=F", "GC=F", "SI=F", "HG=F")
 _MAX_BARE_HOMEPAGE_LINKS = 2
+_HISTORY_YEAR_HEADING_RE = re.compile(r"^(?:公元前\s*\d{1,4}|\d{3,4})\s*年\s*[：:·—–-]")
 _DIRECT_LINK_SECTIONS = (
     "全球重大事件",
     "事实核查",
@@ -78,6 +79,8 @@ class StructureParser(HTMLParser):
         self._section: dict[str, Any] | None = None
         self._item: dict[str, Any] | None = None
         self._h3_links: list[str] = []
+        self._strong_depth = 0
+        self._strong_text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -86,10 +89,16 @@ class StructureParser(HTMLParser):
             self._text = []
             self._section = None
             self._item = None
+            self._strong_depth = 0
+            self._strong_text = []
         elif tag == "h3":
             self._heading = tag
             self._text = []
             self._h3_links = []
+        elif tag in {"strong", "b"} and self._section is not None and self._heading is None:
+            if self._strong_depth == 0:
+                self._strong_text = []
+            self._strong_depth += 1
         elif tag == "a":
             href = dict(attrs).get("href")
             if href:
@@ -107,9 +116,19 @@ class StructureParser(HTMLParser):
         self.visible_text.append(data)
         if self._heading:
             self._text.append(data)
+        if self._strong_depth > 0:
+            self._strong_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
+        if tag in {"strong", "b"} and self._strong_depth > 0:
+            self._strong_depth -= 1
+            if self._strong_depth == 0 and self._section is not None:
+                strong_val = _clean("".join(self._strong_text))
+                if _HISTORY_YEAR_HEADING_RE.match(strong_val):
+                    self._section["strong_year_count"] += 1
+                self._strong_text = []
+            return
         if tag != self._heading:
             return
         value = _clean("".join(self._text))
@@ -118,6 +137,7 @@ class StructureParser(HTMLParser):
                 "name": _section_name(value),
                 "h3_count": 0,
                 "li_count": 0,
+                "strong_year_count": 0,
                 "items": [],
                 "links": [],
             }
@@ -272,7 +292,15 @@ def validate(content: str, local_date: date) -> list[str]:
         if history_section is not None:
             errors.append("history_section_forbidden_at_17")
     else:
-        history_count = max(history_section["h3_count"], history_section["li_count"]) if history_section else 0
+        history_count = (
+            max(
+                history_section["h3_count"],
+                history_section["li_count"],
+                history_section["strong_year_count"],
+            )
+            if history_section
+            else 0
+        )
         if not 3 <= history_count <= 5:
             errors.append(f"history_event_count:{history_count}_not_in_3_5")
     method_index, _ = _find_section(parser.sections, "数据与方法说明")

@@ -110,6 +110,25 @@ class ValidateBriefTests(unittest.TestCase):
     def test_history_accepts_semantic_list_items(self):
         self.assertEqual(validator.validate(build_list_history_mail(), date(2026, 8, 4)), [])
 
+    def test_history_accepts_strong_year_paragraph_items(self):
+        strong_items = (
+            "<h2>九、历史上的今天（1月2日）</h2>"
+            "<div><p><strong>1818年：英国土木工程师学会成立</strong>（工程）</p></div>"
+            "<div><p><strong>1900年：门户开放照会宣布</strong>（外交）</p></div>"
+            "<div><p><strong>1921年：科幻剧《R.U.R.》首演</strong>（文化）</p></div>"
+            "<div><p><strong>1959年：苏联发射月球1号</strong>（科学）</p></div>"
+        )
+        mail = build_mail(history=False).replace("<h2>数据与方法说明</h2>", f"{strong_items}<h2>数据与方法说明</h2>")
+        self.assertEqual(validator.validate(mail, date(2026, 8, 4)), [])
+
+        too_few = (
+            "<h2>九、历史上的今天（1月2日）</h2>"
+            "<div><p><strong>1818年：事件一</strong></p></div>"
+            "<div><p><strong>1900年：事件二</strong></p></div>"
+        )
+        bad_mail = build_mail(history=False).replace("<h2>数据与方法说明</h2>", f"{too_few}<h2>数据与方法说明</h2>")
+        self.assertIn("history_event_count:2_not_in_3_5", validator.validate(bad_mail, date(2026, 8, 4)))
+
     def test_history_must_precede_method_footer(self):
         mail = build_mail().replace("<h2>九、历史上的今天</h2>", "<h2>历史上的今天</h2>").replace(
             "<h2>数据与方法说明</h2>", "<h2>八、数据与方法说明</h2>"
