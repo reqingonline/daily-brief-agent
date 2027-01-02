@@ -19,47 +19,23 @@ def _int(value: Any) -> int:
 
 
 def format_usage_banner_html(metrics: dict[str, Any]) -> str:
-    """生成适配 Gmail / Proton Mail / 手机端的顶部内联样式 Token 统计条。"""
+    """生成适配 Gmail / Proton Mail / 网页端的极简顶部模型与 Token 消耗条。"""
 
     model = html.escape(str(metrics.get("model") or "unknown"))
     input_tokens = _int(metrics.get("input_tokens"))
     output_tokens = _int(metrics.get("output_tokens"))
-    thinking_tokens = _int(metrics.get("thinking_tokens"))
     cache_read_tokens = _int(metrics.get("cache_read_tokens"))
-    # agy 的 input_tokens 与 total_tokens 不含 cache_read_tokens；此处按与 Codex 一致的全口径汇总，
-    # 同时拆分展示“新增输入 / 缓存命中 / 输出（含思考）”，避免缓存数大于总数的歧义。
+    # 按全口径汇总（新增输入 + 缓存命中 + 输出），顶部仅展示模型名与总消耗，保持版面干净。
     total_with_cache = input_tokens + cache_read_tokens + output_tokens
-    tool_calls = _int(metrics.get("tool_calls"))
-    duration_seconds = _int(round(float(metrics.get("duration_seconds") or 0)))
-    attempts = _int(metrics.get("attempts"))
 
-    detail_parts = [f"新增输入 {input_tokens:,}"]
-    if cache_read_tokens > 0:
-        detail_parts.append(f"缓存命中 {cache_read_tokens:,}")
-    if thinking_tokens > 0:
-        detail_parts.append(f"输出 {output_tokens:,}（含思考 {thinking_tokens:,}）")
-    else:
-        detail_parts.append(f"输出 {output_tokens:,}")
-
-    meta_parts = [
-        f"模型 <strong>{model}</strong>",
-        f"Token 总计 <strong>{total_with_cache:,}</strong>（{' / '.join(detail_parts)}）",
-    ]
-    if tool_calls > 0:
-        meta_parts.append(f"联网调用 <strong>{tool_calls}</strong> 次")
-    if duration_seconds > 0:
-        meta_parts.append(f"耗时 <strong>{duration_seconds} s</strong>")
-    if attempts > 1:
-        meta_parts.append(f"重写 <strong>{attempts - 1}</strong> 次")
-
-    summary = "｜".join(meta_parts)
+    summary = f"模型 <strong>{model}</strong>｜消耗 <strong>{total_with_cache:,}</strong> tokens"
     return (
         '<div data-daily-brief-usage="1" '
         'style="max-width:760px;margin:12px auto 0 auto;padding:8px 14px;'
         'background-color:#F8FAFC;border:1px solid #E5E7EB;border-radius:4px;'
         "font-family:Arial,'PingFang SC','Microsoft YaHei',sans-serif;"
         'font-size:12px;line-height:1.5;color:#4B5563;">'
-        f"本期生成统计：{summary}"
+        f"{summary}"
         "</div>\n"
     )
 
