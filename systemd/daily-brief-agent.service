@@ -1,7 +1,8 @@
 [Unit]
 Description=Generate, validate, and send the daily briefing
 Wants=network-online.target
-After=network-online.target
+After=network-online.target daily-brief-subscription.service
+OnFailure=daily-brief-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -12,6 +13,12 @@ Environment=TZ=Asia/Shanghai
 EnvironmentFile=-/opt/daily-brief-agent/.env
 UMask=0077
 TimeoutStartSec=90min
+MemoryHigh=1200M
+MemoryMax=1450M
+MemorySwapMax=1G
+OOMPolicy=kill
+OOMScoreAdjust=500
+TasksMax=256
 ExecStart=/opt/daily-brief-agent/scripts/run-daily-brief.sh
 
 [Install]

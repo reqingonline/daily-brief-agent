@@ -1,0 +1,16 @@
+[Unit]
+Description=Send failure alert email for %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=dailybrief
+Group=dailybrief
+WorkingDirectory=/opt/daily-brief-agent
+Environment=TZ=Asia/Shanghai
+EnvironmentFile=-/opt/daily-brief-agent/.env
+UMask=0077
+TimeoutStartSec=60s
+MemoryMax=128M
+TasksMax=32
+ExecStart=/opt/daily-brief-agent/scripts/send-failure-alert.sh %i

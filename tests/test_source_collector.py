@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -492,6 +493,165 @@ class SourceCollectorParserTests(unittest.TestCase):
         self.assertEqual(result["Shanghai Composite"]["change_pct"], 0.28)
         self.assertEqual(result["Shanghai Composite"]["data_time"], "2026-08-04T09:58:45+08:00")
         self.assertEqual(result["Shenzhen Component"]["provider"], "Tencent quote")
+
+    def test_fetch_text_handles_http_exception_and_unknown_charset(self):
+        self.assertEqual(collector.FETCH_TIMEOUT, 15)
+
+        with mock.patch("urllib.request.urlopen", side_effect=http.client.RemoteDisconnected("closed")), mock.patch(
+            "time.sleep"
+        ):
+            with self.assertRaises(collector.FetchError) as ctx:
+                collector.fetch_text("https://example.com/feed", retries=1)
+        self.assertIn("RemoteDisconnected", str(ctx.exception))
+
+        class FakeResponse:
+            def __init__(self) -> None:
+                self.headers = mock.Mock()
+                self.headers.get_content_charset.return_value = "x-nonexistent-charset"
+
+            def read(self, _limit: int = -1) -> bytes:
+                return "中文内容".encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+            self.assertEqual(collector.fetch_text("https://example.com/feed", retries=0), "中文内容")
+
+    def test_collect_feed_group_circuit_breaker_skips_host_after_three_failures(self):
+        calls: list[str] = []
+
+        def fake_fetch(url: str, **_kwargs):
+            calls.append(url)
+            if "bad.example.com" in url:
+                raise collector.FetchError("fetch_failed:TimeoutError")
+            return """<rss><channel><item><title>Good item</title><link>https://good.example.com/1</link>
+            <pubDate>Fri, 14 Aug 2026 01:00:00 GMT</pubDate></item></channel></rss>"""
+
+        feeds = [
+            ("Bad 1", "https://bad.example.com/1"),
+            ("Bad 2", "https://bad.example.com/2"),
+            ("Bad 3", "https://bad.example.com/3"),
+            ("Bad 4", "https://bad.example.com/4"),
+            ("Good", "https://good.example.com/rss"),
+        ]
+        errors: list[dict[str, str]] = []
+        host_failures: dict[str, int] = {}
+        with mock.patch.object(collector, "fetch_text", side_effect=fake_fetch):
+            result = collector.collect_feed_group(
+                feeds,
+                datetime(2026, 8, 14, 2, tzinfo=timezone.utc),
+                errors,
+                section="test",
+                max_age_hours=48,
+                host_failures=host_failures,
+            )
+        self.assertNotIn("https://bad.example.com/4", calls)
+        self.assertIn("https://good.example.com/rss", calls)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertTrue(any(err["error"] == "circuit_open:bad.example.com" for err in errors))
+
+    def test_collect_feed_group_respects_deadline(self):
+        calls: list[str] = []
+        errors: list[dict[str, str]] = []
+        with mock.patch.object(collector, "fetch_text", side_effect=lambda url, **_kw: calls.append(url) or "<rss/>"):
+            collector.collect_feed_group(
+                [("Feed A", "https://example.com/a"), ("Feed B", "https://example.com/b")],
+                datetime(2026, 8, 14, 2, tzinfo=timezone.utc),
+                errors,
+                section="test",
+                max_age_hours=48,
+                deadline=0.0,
+            )
+        self.assertEqual(calls, [])
+        self.assertTrue(any(err["error"] == "deadline_exceeded" for err in errors))
+
+    def test_collect_all_weekend_skips_earnings_and_market_health_gate(self):
+        regular_news = {
+            "sources": [{"ok": True, "items": 1}] * 8,
+            "lanes": [{"sources_ok": 1, "items": 40}] * 7,
+            "items": [{"title": f"Regular {i}", "url": f"https://example.com/{i}"} for i in range(40)],
+        }
+        empty_group = {"sources": [], "items": []}
+        buzzing = {"sources": [], "items": [], "discovery_only": [], "selection_limit": 3, "enabled": True}
+        weekend_utc = datetime(2026, 8, 15, 0, tzinfo=timezone.utc)  # Saturday CST
+        with mock.patch.object(collector, "collect_news", return_value=regular_news), mock.patch.object(
+            collector, "collect_buzzing", return_value=buzzing
+        ), mock.patch.object(collector, "collect_feed_group", return_value=empty_group), mock.patch.object(
+            collector,
+            "collect_markets",
+            return_value={"items": [], "missing": ["02513.HK"], "requested": 22, "core_items": 0, "core_requested": 16},
+        ), mock.patch.object(collector, "collect_earnings_calendar") as mock_earnings:
+            bundle = collector.collect_all(weekend_utc)
+        mock_earnings.assert_not_called()
+        self.assertFalse(bundle["health"]["critical"])
+
+    def test_collect_all_weekday_market_tolerance_and_earnings_guard(self):
+        regular_news = {
+            "sources": [{"ok": True, "items": 1}] * 8,
+            "lanes": [{"sources_ok": 1, "items": 40}] * 7,
+            "items": [{"title": f"Regular {i}", "url": f"https://example.com/{i}"} for i in range(40)],
+        }
+        empty_group = {"sources": [], "items": []}
+        buzzing = {"sources": [], "items": [], "discovery_only": [], "selection_limit": 3, "enabled": True}
+        weekday_utc = datetime(2026, 8, 14, 0, tzinfo=timezone.utc)  # Friday CST
+
+        with mock.patch.object(collector, "collect_news", return_value=regular_news), mock.patch.object(
+            collector, "collect_buzzing", return_value=buzzing
+        ), mock.patch.object(collector, "collect_feed_group", return_value=empty_group), mock.patch.object(
+            collector,
+            "collect_markets",
+            return_value={"items": [{"key": "A"}] * 13, "missing": [], "requested": 22, "core_items": 13, "core_requested": 16},
+        ), mock.patch.object(
+            collector,
+            "collect_earnings_calendar",
+            side_effect=collector.FetchError("nasdaq_down"),
+        ):
+            bundle_ok = collector.collect_all(weekday_utc)
+        self.assertFalse(bundle_ok["health"]["critical"])
+        self.assertTrue(any(err["section"] == "earnings" for err in bundle_ok["errors"]))
+
+        with mock.patch.object(collector, "collect_news", return_value=regular_news), mock.patch.object(
+            collector, "collect_buzzing", return_value=buzzing
+        ), mock.patch.object(collector, "collect_feed_group", return_value=empty_group), mock.patch.object(
+            collector,
+            "collect_markets",
+            return_value={"items": [{"key": "A"}] * 12, "missing": [], "requested": 22, "core_items": 12, "core_requested": 16},
+        ), mock.patch.object(
+            collector,
+            "collect_earnings_calendar",
+            return_value={"items": [], "requested": 0, "available": 0},
+        ):
+            bundle_crit = collector.collect_all(weekday_utc)
+        self.assertTrue(bundle_crit["health"]["critical"])
+
+    def test_rendered_bundle_shows_core_futures_tickers_visibly(self):
+        empty_group = {"sources": [], "items": []}
+        bundle = {
+            "collected_at": "2026-07-28T03:00:00Z",
+            "local_date": "2026-07-28",
+            "health": {
+                "news_sources_ok": 0,
+                "news_items": 0,
+                "fact_check_items": 0,
+                "think_tank_items": 0,
+                "war_items": 0,
+                "market_items": 0,
+                "market_requested": 0,
+            },
+            "news": empty_group,
+            "fact_checks": empty_group,
+            "think_tanks": empty_group,
+            "war": empty_group,
+            "markets": {"items": [], "missing": []},
+            "errors": [],
+        }
+        output = collector.render_markdown(bundle)
+        for ticker in ("ZC=F", "ZW=F", "ZS=F", "GC=F", "SI=F", "HG=F"):
+            self.assertIn(ticker, output)
 
 
 if __name__ == "__main__":

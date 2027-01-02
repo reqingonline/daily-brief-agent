@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import unittest
 from datetime import date, datetime, timezone
 
@@ -9,6 +10,7 @@ from daily_brief_agent.earnings_calendar import (
     gate_official_link,
     parse_nasdaq_earnings_date,
 )
+from daily_brief_agent.source_collector import FetchError
 
 
 class EarningsCalendarTests(unittest.TestCase):
@@ -154,6 +156,56 @@ class EarningsCalendarTests(unittest.TestCase):
         self.assertTrue(record["today_release"])
         self.assertEqual(record["announcement_date"], "2026-08-21")
         self.assertIn("sec.gov/Archives/edgar/data/1045810/", record["official_link"])
+
+    def test_collect_isolates_fetch_error_http_exception_and_lookup_error(self):
+        def fake_fetch(url: str):
+            if "ERR1" in url:
+                raise FetchError("fetch_failed:URLError")
+            if "ERR2" in url:
+                raise http.client.IncompleteRead(b"partial")
+            if "ERR3" in url:
+                raise LookupError("unknown encoding")
+            return {
+                "data": {
+                    "announcement": "Earnings announcement* for JPM: Aug 21, 2026",
+                    "reportText": "Expected today.",
+                }
+            }
+
+        def fake_sec(_url: str):
+            raise FetchError("fetch_failed:HTTPError")
+
+        errors: list[dict[str, str]] = []
+        result = collect_earnings(
+            [
+                {"key": "ERR1", "provider_symbol": "ERR1", "display_name": "Err1", "market": "US"},
+                {"key": "ERR2", "provider_symbol": "ERR2", "display_name": "Err2", "market": "US"},
+                {"key": "ERR3", "provider_symbol": "ERR3", "display_name": "Err3", "market": "US"},
+                {
+                    "key": "JPM",
+                    "provider_symbol": "JPM",
+                    "display_name": "摩根大通",
+                    "market": "US",
+                    "sec_cik": "0000019617",
+                    "official_domains": ("jpmorganchase.com", "sec.gov"),
+                },
+            ],
+            datetime(2026, 8, 21, 2, tzinfo=timezone.utc),
+            fetch_json=fake_fetch,
+            fetch_optional_json=fake_sec,
+            errors=errors,
+        )
+        self.assertEqual(result["requested"], 4)
+        self.assertEqual(result["available"], 1)
+        by_key = {item["key"]: item for item in result["items"]}
+        self.assertEqual(by_key["ERR1"]["detail"], "provider_failed:FetchError")
+        self.assertEqual(by_key["ERR2"]["detail"], "provider_failed:IncompleteRead")
+        self.assertEqual(by_key["ERR3"]["detail"], "provider_failed:LookupError")
+        self.assertEqual(by_key["JPM"]["status"], "ok")
+        self.assertFalse(by_key["JPM"]["today_release"])
+        self.assertTrue(
+            any(err["section"] == "earnings_official" and err["source"] == "JPM" for err in errors)
+        )
 
 
 if __name__ == "__main__":

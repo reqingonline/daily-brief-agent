@@ -177,6 +177,9 @@ def extract_safe_body_from_message(msg: Message) -> str:
     return "\n".join(rendered)[:MAX_INLINE_BODY_BYTES]
 
 
+_MSG_ID_TOKEN_RE = re.compile(r"<[^<>\s]{1,200}>")
+
+
 def build_reply_email(
     *,
     sender_address: str,
@@ -196,10 +199,15 @@ def build_reply_email(
         reply["Subject"] = f"Re: {cleaned_subject}"
     else:
         reply["Subject"] = "Re: 每日大事与市场简报订阅"
-    if original_message_id:
-        reply["In-Reply-To"] = original_message_id.strip()
-        refs = " ".join(part for part in (original_references.strip(), original_message_id.strip()) if part)
-        reply["References"] = refs
+    clean_msg_ids = _MSG_ID_TOKEN_RE.findall(original_message_id or "")
+    in_reply_to = clean_msg_ids[0] if clean_msg_ids else ""
+    clean_refs = _MSG_ID_TOKEN_RE.findall(original_references or "")[-20:]
+    if in_reply_to:
+        reply["In-Reply-To"] = in_reply_to
+        if in_reply_to not in clean_refs:
+            clean_refs.append(in_reply_to)
+    if clean_refs:
+        reply["References"] = " ".join(clean_refs)
     reply["Auto-Submitted"] = "auto-replied"
     reply.set_content(REPLIES[outcome] + "\n")
     return reply
@@ -274,6 +282,7 @@ def process_imap_subscriptions(
         "scanned": 0,
         "commands_applied": 0,
         "replies_sent": 0,
+        "reply_failures": 0,
         "skipped": 0,
     }
 
@@ -331,15 +340,23 @@ def process_imap_subscriptions(
             stats["commands_applied"] += 1
 
         if record["phase"] == "state_applied":
-            reply_msg = build_reply_email(
-                sender_address=reply_sender,
-                recipient=sender,
-                original_subject=subject,
-                original_message_id=headers.get("message-id", ""),
-                original_references=headers.get("references", ""),
-                outcome=record["outcome"],
-            )
-            send_reply_fn(reply_msg)
+            try:
+                reply_msg = build_reply_email(
+                    sender_address=reply_sender,
+                    recipient=sender,
+                    original_subject=subject,
+                    original_message_id=headers.get("message-id", ""),
+                    original_references=headers.get("references", ""),
+                    outcome=record["outcome"],
+                )
+                send_reply_fn(reply_msg)
+            except Exception as exc:
+                stats["reply_failures"] += 1
+                print(
+                    f"imap_reply_warning=reply_failed:{type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                continue
             record = journal.advance(journal_id, "replied")
             stats["replies_sent"] += 1
 

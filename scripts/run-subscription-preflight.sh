@@ -46,9 +46,24 @@ fi
 SUBSCRIPTION_MODE="${SUBSCRIPTION_MODE:-gmail}"
 
 mkdir -p "$STATE_DIR"
-rm -f "$MARKER"
+LOCK_FILE="${DAILY_BRIEF_PREFLIGHT_LOCK:-$STATE_DIR/daily-brief-preflight.lock}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "subscription_preflight_error=already_running" >&2
+    exit 1
+  fi
+fi
+
 marker_tmp="$(mktemp "$STATE_DIR/.subscription-preflight.XXXXXX")"
-trap 'rm -f "$marker_tmp"' EXIT
+cleanup_preflight() {
+  local rc=$?
+  rm -f "${marker_tmp:-}"
+  if (( rc != 0 )); then
+    rm -f "$MARKER"
+  fi
+}
+trap cleanup_preflight EXIT
 
 case "$SUBSCRIPTION_MODE" in
   static)

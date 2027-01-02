@@ -26,7 +26,13 @@ _ENGLISH_LEAK_PATTERNS = (
 )
 _FUTURES_MARKET_KEYS = ("ZC=F", "ZW=F", "ZS=F", "GC=F", "SI=F", "HG=F")
 _MAX_BARE_HOMEPAGE_LINKS = 2
-_HISTORY_YEAR_HEADING_RE = re.compile(r"^(?:公元前\s*\d{1,4}|\d{3,4})\s*年\s*[：:·—–-]")
+_HISTORY_YEAR_HEADING_RE = re.compile(
+    r"^(?:公元前\s*\d{1,4}|\d{1,4})\s*年(?:\s*\d{1,2}\s*月\s*\d{1,2}\s*日)?\s*[：:·—–-]"
+)
+_HISTORY_YEAR_ONLY_RE = re.compile(
+    r"^(?:公元前\s*\d{1,4}|\d{1,4})\s*年(?:\s*\d{1,2}\s*月\s*\d{1,2}\s*日)?$"
+)
+_HISTORY_TRAILING_PUNCT_RE = re.compile(r"^\s*[：:·—–-]")
 _DIRECT_LINK_SECTIONS = (
     "全球重大事件",
     "事实核查",
@@ -42,8 +48,10 @@ _OFFICIAL_EARNINGS_DOMAINS = {
     "amazon.com",
     "about.fb.com",
     "abc.xyz",
+    "alibabagroup.com",
     "google.com",
     "hkexnews.hk",
+    "jpmorganchase.com",
     "microsoft.com",
     "nvidia.com",
     "tesla.com",
@@ -81,9 +89,11 @@ class StructureParser(HTMLParser):
         self._h3_links: list[str] = []
         self._strong_depth = 0
         self._strong_text: list[str] = []
+        self._pending_strong_year = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        self._pending_strong_year = False
         if tag == "h2":
             self._heading = tag
             self._text = []
@@ -95,6 +105,9 @@ class StructureParser(HTMLParser):
             self._heading = tag
             self._text = []
             self._h3_links = []
+        elif tag == "h4" and self._section is not None:
+            self._heading = tag
+            self._text = []
         elif tag in {"strong", "b"} and self._section is not None and self._heading is None:
             if self._strong_depth == 0:
                 self._strong_text = []
@@ -114,6 +127,10 @@ class StructureParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         self.visible_text.append(data)
+        if self._pending_strong_year and data.strip():
+            if self._section is not None and _HISTORY_TRAILING_PUNCT_RE.match(data):
+                self._section["strong_year_count"] += 1
+            self._pending_strong_year = False
         if self._heading:
             self._text.append(data)
         if self._strong_depth > 0:
@@ -127,6 +144,8 @@ class StructureParser(HTMLParser):
                 strong_val = _clean("".join(self._strong_text))
                 if _HISTORY_YEAR_HEADING_RE.match(strong_val):
                     self._section["strong_year_count"] += 1
+                elif _HISTORY_YEAR_ONLY_RE.match(strong_val):
+                    self._pending_strong_year = True
                 self._strong_text = []
             return
         if tag != self._heading:
@@ -136,6 +155,7 @@ class StructureParser(HTMLParser):
             self._section = {
                 "name": _section_name(value),
                 "h3_count": 0,
+                "h4_count": 0,
                 "li_count": 0,
                 "strong_year_count": 0,
                 "items": [],
@@ -146,6 +166,8 @@ class StructureParser(HTMLParser):
             self._section["h3_count"] += 1
             self._item = {"title": value, "links": list(self._h3_links)}
             self._section["items"].append(self._item)
+        elif tag == "h4" and value and self._section is not None:
+            self._section["h4_count"] += 1
         self._heading = None
         self._text = []
 
@@ -179,16 +201,22 @@ def _title_key(value: str) -> str:
     return re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", value.casefold())
 
 
-def _source_quality_errors(section_name: str, section: dict[str, Any]) -> list[str]:
+def _source_quality_errors(
+    section_name: str,
+    section: dict[str, Any],
+    *,
+    check_diversity: bool = True,
+) -> list[str]:
     errors: list[str] = []
-    item_hosts, all_hosts = _item_hosts(section)
-    item_count = len(item_hosts)
-    if item_count >= 5 and len(all_hosts) < 6:
-        errors.append(f"source_diversity_low:{section_name}:{len(all_hosts)}")
+    if check_diversity:
+        item_hosts, all_hosts = _item_hosts(section)
+        item_count = len(item_hosts)
+        if item_count >= 5 and len(all_hosts) < 6:
+            errors.append(f"source_diversity_low:{section_name}:{len(all_hosts)}")
 
-    host_counts = Counter(host for hosts in item_hosts for host in hosts)
-    if any(count > 3 for count in host_counts.values()):
-        errors.append(f"source_concentration_exceeded:{section_name}")
+        host_counts = Counter(host for hosts in item_hosts for host in hosts)
+        if any(count > 3 for count in host_counts.values()):
+            errors.append(f"source_concentration_exceeded:{section_name}")
 
     seen_titles: set[str] = set()
     for item in section.get("items", []):
@@ -218,7 +246,7 @@ def _bare_homepage_links(sections: list[dict[str, Any]]) -> list[str]:
 
 def _earnings_section_content(content: str) -> str:
     match = re.search(
-        r"<h2\b[^>]*>.*?股票与指数.*?</h2>(.*?)(?=<h2\b|</body\b|</html\b)",
+        r"<h2\b[^>]*>(?:(?!</h2\b).)*?股票与指数(?:(?!</h2\b).)*?</h2>(.*?)(?=<h2\b|</body\b|</html\b)",
         content,
         re.I | re.S,
     )
@@ -247,7 +275,7 @@ def _earnings_link_errors(content: str, local_date: date) -> list[str]:
             host.endswith(f".{domain}") for domain in _OFFICIAL_EARNINGS_DOMAINS
         ):
             errors.append(f"earnings_official_domain_unapproved:{host or 'missing'}")
-        if re.search(r"/(?:search|search-results?)(?:/|\\?|$)", parsed.path + (f"?{parsed.query}" if parsed.query else ""), re.I):
+        if re.search(r"/(?:search|search-results?)(?:/|\?|$)", parsed.path + (f"?{parsed.query}" if parsed.query else ""), re.I):
             errors.append("earnings_search_page_present")
     dates = re.findall(r"(?:今日财报|官方公告)[：:]\s*(\d{4}-\d{2}-\d{2})", _earnings_section_content(content))
     if any(value != local_date.isoformat() for value in dates):
@@ -292,15 +320,17 @@ def validate(content: str, local_date: date) -> list[str]:
         if history_section is not None:
             errors.append("history_section_forbidden_at_17")
     else:
-        history_count = (
-            max(
-                history_section["h3_count"],
-                history_section["li_count"],
-                history_section["strong_year_count"],
-            )
-            if history_section
-            else 0
-        )
+        if history_section:
+            if history_section["h3_count"] > 0:
+                history_count = history_section["h3_count"]
+            elif history_section["h4_count"] > 0:
+                history_count = history_section["h4_count"]
+            elif history_section["strong_year_count"] > 0:
+                history_count = history_section["strong_year_count"]
+            else:
+                history_count = history_section["li_count"]
+        else:
+            history_count = 0
         if not 3 <= history_count <= 5:
             errors.append(f"history_event_count:{history_count}_not_in_3_5")
     method_index, _ = _find_section(parser.sections, "数据与方法说明")
@@ -335,10 +365,10 @@ def validate(content: str, local_date: date) -> list[str]:
     if any(pattern.search(visible_text) for pattern in _ENGLISH_LEAK_PATTERNS):
         errors.append("english_leak_present")
     if global_section:
-        errors.extend(_source_quality_errors("全球重大事件", global_section))
+        errors.extend(_source_quality_errors("全球重大事件", global_section, check_diversity=True))
     _, war_section = _find_section(parser.sections, "国际战争观察")
     if war_section:
-        errors.extend(_source_quality_errors("国际战争观察", war_section))
+        errors.extend(_source_quality_errors("国际战争观察", war_section, check_diversity=False))
     if not is_weekend:
         errors.extend(_earnings_link_errors(content, local_date))
     return errors

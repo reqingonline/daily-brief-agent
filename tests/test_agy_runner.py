@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from daily_brief_agent.agy_runner import (
     DEFAULT_SESSION_SETTINGS,
@@ -170,6 +174,78 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
             self.assertEqual(rc, 0)
             self.assertEqual(output_file.read_text(encoding="utf-8").strip(), "OK_BODY")
             self.assertIn('"status": "SUCCESS"', events_file.read_text(encoding="utf-8"))
+
+    def test_run_agy_watchdog_kills_hanging_process(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="daily-brief-agy-hang-") as raw_root:
+            root = Path(raw_root)
+            prompt_file = root / "prompt.txt"
+            output_file = root / "out.md"
+            events_file = root / "events.jsonl"
+            stderr_file = root / "stderr.log"
+            prompt_file.write_text("挂死测试", encoding="utf-8")
+
+            fake_agy = root / "hang_agy.py"
+            fake_agy.write_text(
+                "import sys, time\nsys.stdin.readline()\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            wrapper = root / ("hang-agy.cmd" if os.name == "nt" else "hang-agy")
+            if os.name == "nt":
+                wrapper.write_text(f'@"{sys.executable}" "{fake_agy}" %*\r\n', encoding="utf-8")
+            else:
+                write_executable(wrapper, f'#!/usr/bin/env bash\nexec "{sys.executable}" "{fake_agy}" "$@"\n')
+
+            started = time.monotonic()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = run_agy(
+                    agy_bin=str(wrapper),
+                    model="gemini-helium-xhigh",
+                    prompt_file=prompt_file,
+                    output_file=output_file,
+                    events_file=events_file,
+                    stderr_file=stderr_file,
+                    workspace=root,
+                    timeout_seconds=1,
+                    kill_grace_seconds=0.2,
+                )
+            elapsed = time.monotonic() - started
+            self.assertEqual(rc, 124)
+            self.assertLess(elapsed, 8.0)
+            self.assertIn("agy_runner_error=timeout:1s", stderr_buf.getvalue())
+
+    def test_run_agy_timeout_zero_disables_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="daily-brief-agy-notimeout-") as raw_root:
+            root = Path(raw_root)
+            prompt_file = root / "prompt.txt"
+            output_file = root / "out.md"
+            events_file = root / "events.jsonl"
+            stderr_file = root / "stderr.log"
+            prompt_file.write_text("正常测试", encoding="utf-8")
+
+            fake_agy = root / "quick_agy.py"
+            fake_agy.write_text(
+                'import json, sys\nsys.stdin.readline()\nprint(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "FAST_OK", "usage": {}}}))\n',
+                encoding="utf-8",
+            )
+            wrapper = root / ("quick-agy.cmd" if os.name == "nt" else "quick-agy")
+            if os.name == "nt":
+                wrapper.write_text(f'@"{sys.executable}" "{fake_agy}" %*\r\n', encoding="utf-8")
+            else:
+                write_executable(wrapper, f'#!/usr/bin/env bash\nexec "{sys.executable}" "{fake_agy}" "$@"\n')
+
+            with mock.patch.dict(os.environ, {"AGY_TIMEOUT_SECONDS": "0"}):
+                rc = run_agy(
+                    agy_bin=str(wrapper),
+                    model="gemini-helium-xhigh",
+                    prompt_file=prompt_file,
+                    output_file=output_file,
+                    events_file=events_file,
+                    stderr_file=stderr_file,
+                    workspace=root,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(output_file.read_text(encoding="utf-8").strip(), "FAST_OK")
 
     def test_runner_with_agy_provider_repairs_and_sends(self) -> None:
         with tempfile.TemporaryDirectory(prefix="daily-brief-agy-runner-") as raw_root:

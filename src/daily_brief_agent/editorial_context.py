@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
@@ -151,7 +152,13 @@ def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
         headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "identity"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        value = json.loads(response.read(3_000_000).decode("utf-8"))
+        raw = response.read(3_000_000)
+        charset = response.headers.get_content_charset() or "utf-8"
+        try:
+            text = raw.decode(charset, errors="replace")
+        except LookupError:
+            text = raw.decode("utf-8", errors="replace")
+        value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError("history_json_root_not_object")
     return value
@@ -194,7 +201,16 @@ def fetch_history_candidates(now: datetime | None = None) -> tuple[list[dict[str
         url = f"https://api.wikimedia.org/feed/v1/wikipedia/{language}/onthisday/events/{path}"
         try:
             payload = fetch_json(url)
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            urllib.error.HTTPError,
+            http.client.HTTPException,
+            LookupError,
+            TimeoutError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
             errors.append(f"{language}:{type(exc).__name__}")
             continue
         for raw in payload.get("events") or []:

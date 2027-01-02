@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import email.mime.multipart
 import email.mime.text
+import io
+import smtplib
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -11,6 +14,7 @@ from typing import Any
 
 from daily_brief_agent.command_journal import CommandJournal
 from daily_brief_agent.imap_subscription_manager import (
+    build_reply_email,
     extract_safe_body_from_message,
     imap_since_date,
     infer_imap_host,
@@ -165,6 +169,82 @@ class ImapSubscriptionManagerTests(unittest.TestCase):
             self.assertEqual(stats2["commands_applied"], 0)
             self.assertEqual(stats2["replies_sent"], 0)
             self.assertEqual(len(replies), 2)
+
+    def test_build_reply_email_sanitizes_folded_references_and_message_id(self) -> None:
+        reply = build_reply_email(
+            sender_address="owner@example.com",
+            recipient="reader@example.org",
+            original_subject="Re: 每日大事\r\n 简报",
+            original_message_id=" <msg-3@example.org>\r\n ",
+            original_references="<msg-1@example.org>\r\n\t<msg-2@example.org>\n  junk-token",
+            outcome="new_subscription",
+        )
+        self.assertEqual(reply["In-Reply-To"], "<msg-3@example.org>")
+        self.assertEqual(
+            reply["References"],
+            "<msg-1@example.org> <msg-2@example.org> <msg-3@example.org>",
+        )
+        self.assertNotIn("\r", reply["References"])
+        self.assertNotIn("\n", reply["References"])
+
+    def test_process_imap_subscriptions_isolates_reply_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="daily-brief-imap-fail-") as raw_root:
+            root = Path(raw_root)
+            store = SubscriberStore(root / "subs.json", expected_owner="owner@example.com")
+            store.initialize(
+                {
+                    "version": 1,
+                    "owner": "owner@example.com",
+                    "fixed_recipients": [],
+                    "subscribers": [],
+                    "updated_at": "2026-12-31T00:00:00+08:00",
+                }
+            )
+            journal = CommandJournal(root / "imap-journal.json")
+            raw_messages = {
+                "201": _make_raw_email(
+                    sender="bounce@example.org",
+                    subject="订阅",
+                    body="订阅",
+                    message_id="<m201@example.org>",
+                ),
+                "202": _make_raw_email(
+                    sender="good@example.org",
+                    subject="订阅",
+                    body="订阅",
+                    message_id="<m202@example.org>",
+                ),
+            }
+            fake_imap = _FakeImapClient(raw_messages)
+            sent_to: list[str] = []
+
+            def flaky_send(msg: EmailMessage) -> None:
+                if msg["To"] == "bounce@example.org":
+                    raise smtplib.SMTPDataError(550, b"mailbox unavailable")
+                sent_to.append(str(msg["To"]))
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                stats = process_imap_subscriptions(
+                    imap_client=fake_imap,
+                    store=store,
+                    journal=journal,
+                    owner="owner@example.com",
+                    reply_sender="owner@example.com",
+                    send_reply_fn=flaky_send,
+                )
+
+            self.assertEqual(stats["commands_applied"], 2)
+            self.assertEqual(stats["replies_sent"], 1)
+            self.assertEqual(stats["reply_failures"], 1)
+            self.assertEqual(sent_to, ["good@example.org"])
+            self.assertEqual(
+                store.read()["subscribers"],
+                ["bounce@example.org", "good@example.org"],
+            )
+            err_text = stderr_buf.getvalue()
+            self.assertIn("imap_reply_warning=reply_failed:SMTPDataError", err_text)
+            self.assertNotIn("bounce@example.org", err_text)
 
 
 if __name__ == "__main__":
